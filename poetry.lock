@@ -518,6 +518,23 @@ files = [
 ]
 
 [[package]]
+name = "dash-uploader"
+version = "0.6.1"
+description = "Upload large files using resumable.js"
+optional = false
+python-versions = "*"
+groups = ["main"]
+files = [
+    {file = "dash_uploader-0.6.1.tar.gz", hash = "sha256:3a7e9ff11db0611d8c43042d0731cfa86022b5a605366b27398e0c5c470e5c29"},
+]
+
+[package.dependencies]
+dash = ">=1.1.0"
+
+[package.extras]
+dev = ["pyyaml (>=5.3.1,<5.4.0)"]
+
+[[package]]
 name = "flask"
 version = "3.0.3"
 description = "A simple framework for building complex web applications."
@@ -2354,4 +2371,4 @@ type = ["pytest-mypy"]
 [metadata]
 lock-version = "2.1"
 python-versions = ">=3.12"
-content-hash = "082ab9494aa09fc4d985b9ebc5430a70fc66fea943832ccdc5c0fa5d2c424242"
+content-hash = "4066bcafe385b491dd9cfcc90b1b4fac14c5a78f796f7a5f8757f153766f4d82"
