@@ -1,0 +1,131 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+build/
+develop-eggs/
+dist/
+downloads/
+eggs/
+.eggs/
+lib/
+lib64/
+parts/
+sdist/
+var/
+wheels/
+pip-wheel-metadata/
+share/python-wheels/
+*.egg-info/
+.installed.cfg
+*.egg
+MANIFEST
+
+# Virtual environments
+venv/
+ENV/
+env/
+.venv
+
+# Database files
+db/
+*.db
+*.sqlite
+*.sqlite3
+*.db-shm
+*.db-wal
+
+# Large data files
+*.gtf
+*.gff
+*.gz
+*.bam
+*.bai
+*.bed
+*.bigWig
+*.bw
+user_upload_test_input_files/
+preprocessing_scripts/
+performance_logs/
+mock_ATSE_lineplot/
+
+# Data and config files (preserve examples)
+*.csv
+*.txt
+*.tsv
+!requirements*.txt
+!*example*.txt
+!*.md
+.env
+!.env.example
+
+# Jupyter Notebooks
+*.ipynb
+.ipynb_checkpoints/
+
+# Test files (temporary debug/test scripts)
+test_*.py
+debug_*.py
+!tests/test_*.py  # Allow proper test files if you create a tests/ directory
+
+# IDE
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+.DS_Store
+
+# Logs
+*.log
+*.out
+
+# Documentation (temporary fix/implementation notes)
+*_FIX.md
+*_FIXES.md
+BIDIRECTIONAL_*.md
+MODAL_*.md
+COMPREHENSIVE_*.md
+DEPLOYMENT_*.md
+VENV_*.md
+
+# Backup files
+*.backup
+*.bak
+
+# Build artifacts
+*.zip
+adding_GENCODE_junctions/
+
+# Temporary migration/build scripts
+build_db_*.py
+build_db_*.sh
+migrate_*.py
+complete_migration.py
+update_*.py
+analyze_*.py
+calculate_*.py
+check_*.py
+clear_*.py
+create_filtered_*.py
+filter_*.py
+find_*.py
+remove_*.py
+verify_*.py
+*_migration_*.py
+
+# Export service (if not ready for production)
+image_export_service.py
+requirements_export_service.txt
+docker-compose.export-service.yml
+Dockerfile.export-service
+
+# Old config files
+src/isoformgazer/db_config_*.py
+src/isoformgazer/*_migration_*.py
+
+# Cached data
+src/isoformgazer/data/
+wiki_pages/
