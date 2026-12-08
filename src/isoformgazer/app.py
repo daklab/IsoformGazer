@@ -1,5 +1,7 @@
 import os
 import math
+import hashlib
+import struct
 import traceback
 from tqdm import tqdm
 import sqlite3
@@ -10,10 +12,18 @@ import base64
 import matplotlib
 matplotlib.use('Agg')
 from pathlib import Path
+import uuid
+import gzip
+import time
+import shutil
+import threading
+import tempfile
+from functools import lru_cache
 import dash
 from dash import html, dcc, dash_table, callback_context, no_update
 import dash_bootstrap_components as dbc
 import dash_daq as daq
+import dash_uploader as du
 import plotly.graph_objs as go
 import plotly.io as pio
 import kaleido
@@ -43,6 +53,18 @@ from isoform_utils import (
     calculate_dynamic_structure_plot_height, parse_gtf_and_calculate_hashes, generate_annotated_gtf,
     get_unique_tissues_for_gene, get_unique_organs_for_gene, get_gene_id_for_gene_name
 )
+from user_data_processing import (
+    UserDataset, UserDataError, LONGREAD, SHORTREAD,
+    apply_table_query, validate_table_filter, cross_filter_rows,
+    cleanup_old_uploads, validate_uploaded_file, isoform_hash,
+    start_preprocessing_job, get_preprocessing_job, remove_session_uploads
+)
+from user_data_parsing import set_cache_dir
+from flask import request as flask_request
+from user_data_visualization import (
+    create_user_data_structure_plot, create_user_data_clustergram,
+    user_structure_plot_height, user_clustergram_matrix, structure_height_slider, clustergram_default_height
+)
 
 RANDOM_SEED = 18
 np.random.seed(RANDOM_SEED)
@@ -66,7 +88,7 @@ def check_database_status():
     return False
 
 
-def setup_local_database(data_dir=None, force_rebuild=False, include_mouse=True):
+def setup_local_database(data_dir=None, force_rebuild=False, include_mouse=True, include_conserved_junctions=None):
     """
     Sets up SQLite database from data files for human and optionally mouse data.
 
@@ -74,7 +96,12 @@ def setup_local_database(data_dir=None, force_rebuild=False, include_mouse=True)
         data_dir: Optional path to data directory. Defaults to src/isoformgazer/data
         force_rebuild: If True, rebuild the database even if it exists
         include_mouse: If True, load mouse data; if False, only load human data (default: True)
+        include_conserved_junctions: If True, load conserved junctions table; if False, skip it;
+                                      if None, follow include_mouse setting (default: None)
     """
+    # Default: load conserved junctions if mouse data is being loaded
+    if include_conserved_junctions is None:
+        include_conserved_junctions = include_mouse
     if data_dir is None:
         base_dir = os.path.dirname(os.path.abspath(__file__))
         data_dir = os.path.join(base_dir, "data")
@@ -116,11 +143,19 @@ def setup_local_database(data_dir=None, force_rebuild=False, include_mouse=True)
     ######################################################################
     # Load human-mouse high-confidence conserved junctions mapping table
     ######################################################################
-    if include_mouse:
+    if include_conserved_junctions:
         print(f"\n================================================================================")
         print(f"Loading human-mouse conserved junctions mapping")
         print(f"================================================================================\n")
-        conserved_junctions_file = os.path.join(mouse_data_dir, "junction_mapping_mouse_human_with_annotations.csv")
+
+        # Determine where to find the conserved junctions file
+        if include_mouse:
+            mouse_data_dir_path = mouse_data_dir
+        else:
+            # If mouse data wasn't loaded, construct the path manually
+            mouse_data_dir_path = os.path.join(data_dir, "mouse")
+
+        conserved_junctions_file = os.path.join(mouse_data_dir_path, "junction_mapping_mouse_human_with_annotations.csv")
 
         with tqdm(desc="Loading conserved junctions mapping data", unit=" rows") as pbar:
             df_conserved = pd.read_csv(conserved_junctions_file)
@@ -133,7 +168,7 @@ def setup_local_database(data_dir=None, force_rebuild=False, include_mouse=True)
         print(f" Processed all {len(df_conserved):,} rows from conserved junctions mapping!")
         print()
     else:
-        print("\nSkipping human-mouse conserved junctions mapping (mouse data not included)")
+        print("\nSkipping human-mouse conserved junctions mapping")
         print()
 
     print("\nFinalizing database...")
@@ -1045,7 +1080,46 @@ def create_loading_progress_figure():
 ###################################################################
 # APPLICATION SETUP
 ###################################################################
-db_path = setup_local_database()
+# Parse command-line arguments for database setup
+import sys
+import argparse
+
+def parse_database_args():
+    """Parse command-line arguments for database setup"""
+    parser = argparse.ArgumentParser(
+        description='IsoformGazer - Isoform Visualization Tool',
+        add_help=False  # Disable default help to avoid conflicts with Dash
+    )
+    parser.add_argument('--include_mouse', type=str, default='True',
+                       choices=['True', 'False', 'true', 'false'],
+                       help='Load mouse data (True/False, default: True)')
+    parser.add_argument('--include_conserved_junctions', type=str, default=None,
+                       choices=['True', 'False', 'true', 'false', None],
+                       help='Load conserved junctions table (True/False, default: follows include_mouse)')
+    parser.add_argument('--force_rebuild', type=str, default='False',
+                       choices=['True', 'False', 'true', 'false'],
+                       help='Force rebuild of database (True/False, default: False)')
+
+    args, unknown = parser.parse_known_args()
+
+    # Convert string booleans to actual booleans
+    include_mouse = args.include_mouse.lower() == 'true'
+    force_rebuild = args.force_rebuild.lower() == 'true'
+    include_conserved_junctions = None
+    if args.include_conserved_junctions is not None:
+        include_conserved_junctions = args.include_conserved_junctions.lower() == 'true'
+
+    return include_mouse, include_conserved_junctions, force_rebuild
+
+# Parse arguments
+include_mouse_arg, include_conserved_junctions_arg, force_rebuild_arg = parse_database_args()
+
+# Setup database with parsed arguments
+db_path = setup_local_database(
+    include_mouse=include_mouse_arg,
+    include_conserved_junctions=include_conserved_junctions_arg,
+    force_rebuild=force_rebuild_arg
+)
 base_dir = os.path.dirname(os.path.abspath(__file__))
 
 # Cache for default gene AACS
@@ -1063,6 +1137,299 @@ if not default_gene_cache:
         save_default_gene_cache(base_dir, db_path, default_gene_cache)
 
 app = dash.Dash(__name__, suppress_callback_exceptions=True)
+
+# 'Isoform Clustermap Sample Averaging' choices for the built-in data (uploads offer what their
+# sample column names support, see configure_custom_tab_for_user_data)
+DATABASE_AVERAGING_OPTIONS = [
+    {'label': 'By Replicate', 'value': 'replicate'},
+    {'label': 'By Tissue', 'value': 'tissue'},
+    {'label': 'None', 'value': 'all'}
+]
+
+
+@app.server.after_request
+def compress_large_json_responses(response):
+    """
+    Gzip large callback responses. The figures of a gene with well over a thousand transcripts are
+    10-20 MB of JSON that compresses to under 1 MB in about 0.1 s, which matters as soon as the app
+    is not used on the machine it runs on.
+    """
+    try:
+        if (response.direct_passthrough
+                or response.status_code != 200
+                or response.mimetype != 'application/json'
+                or 'Content-Encoding' in response.headers
+                or 'gzip' not in flask_request.headers.get('Accept-Encoding', '').lower()):
+            return response
+        payload = response.get_data()
+        if len(payload) < 200_000:
+            return response
+        response.set_data(gzip.compress(payload, compresslevel=4))
+        response.headers['Content-Encoding'] = 'gzip'
+        response.headers.add('Vary', 'Accept-Encoding')
+    except Exception as e:
+        print(f"Response compression skipped: {e}")
+    return response
+
+###################################################################
+# USER DATA UPLOADS
+###################################################################
+# Uploaded files (and the binary indexes built from them) are stored under ISOFORMGAZER_UPLOAD_DIR, or
+# in the system temp folder by default. If running locally, this should be pointed at a disk with plenty 
+# of room when working with multi-GB files:   
+# ISOFORMGAZER_UPLOAD_DIR=/data/isoformgazer_uploads poetry run python src/isoformgazer/app.py
+UPLOAD_FOLDER_ROOT = tempfile.gettempdir()
+UPLOAD_FOLDER = os.path.abspath(os.path.expanduser(
+    os.environ.get('ISOFORMGAZER_UPLOAD_DIR') or os.path.join(UPLOAD_FOLDER_ROOT, "isoformgazer_uploads")
+))
+os.makedirs(UPLOAD_FOLDER, exist_ok=True)
+set_cache_dir(os.path.join(UPLOAD_FOLDER, '_cache'))
+MAX_UPLOAD_SIZE_MB = int(os.environ.get('ISOFORMGAZER_MAX_UPLOAD_MB', 20480))  # 20 GB per file
+
+
+def free_upload_space_bytes():
+    """Free space on the disk that holds the upload folder (None if it cannot be determined)."""
+    try:
+        return shutil.disk_usage(UPLOAD_FOLDER).free
+    except OSError:
+        return None
+
+
+###################################################################
+# Chunk bookkeeping for in-place uploads: chunks of a part-uploaded 
+# file are already on disk is recorded in a small file next to it
+# ('<name>.uploading.chunks': a header identifying the file, then 
+# one bit per chunk). Keeping it on disk rather than in memory means 
+# a server restart in the middle of a multi-GB upload, e.g. Flask
+# reloader picking up an edited file, cannot lose track of what has 
+# already been uploaded. 
+###################################################################
+_UPLOAD_PROGRESS_LOCK = threading.Lock()
+
+
+def _installed_version(package):
+    try:
+        from importlib.metadata import version
+        return version(package)
+    except Exception:
+        return None
+
+
+# NOTE: Werkzeug 3.1.4 shipped a multipart parser that changes the bytes of an uploaded part when a
+# carriage return falls on one of its internal 64 KB buffer boundaries (fixed in 3.1.5, with a
+# follow-up in 3.1.6). This resulted in a failure mode for compressed files, whic are effectively 
+# random bytes. A few hundred MB of them hit this issue almost every time during testing, always at 
+# the same place for the same file. This is corrected in later versions so upgrading was the only 
+# fix needed. 
+WERKZEUG_VERSION = _installed_version('werkzeug')
+WERKZEUG_MULTIPART_BUG = WERKZEUG_VERSION == '3.1.4'
+WERKZEUG_MULTIPART_HINT = (
+    f"The installed Werkzeug {WERKZEUG_VERSION} is known to corrupt binary uploads - upgrade it with "
+    "'poetry run pip install -U \"werkzeug>=3.1.6\"' and restart." if WERKZEUG_MULTIPART_BUG else
+    "Please try the upload again."
+)
+if WERKZEUG_MULTIPART_BUG:
+    print(f"[USER DATA] WARNING: Werkzeug {WERKZEUG_VERSION} corrupts large binary (.gz) uploads. "
+          "Upgrade: poetry run pip install -U \"werkzeug>=3.1.6\"", flush=True)
+# total size, chunk count, chunk size, sha1 of the resumable identifier
+_UPLOAD_STATE_HEADER = struct.Struct('<QII20s')
+
+
+def _upload_identity(identifier):
+    return hashlib.sha1(str(identifier).encode('utf-8', 'replace')).digest()
+
+
+def _upload_state_blank(total_size, total_chunks, chunk_size, identifier):
+    header = _UPLOAD_STATE_HEADER.pack(total_size, total_chunks, chunk_size, _upload_identity(identifier))
+    return header + b'\x00' * ((total_chunks + 7) // 8)
+
+
+def _upload_state_matches(state, total_size, total_chunks, chunk_size, identifier):
+    """Does this record describe the file the browser is sending right now?"""
+    expected_length = _UPLOAD_STATE_HEADER.size + (total_chunks + 7) // 8
+    if state is None or len(state) != expected_length:
+        return False
+    size, chunks, chunk, identity = _UPLOAD_STATE_HEADER.unpack_from(state, 0)
+    return (size == total_size and chunks == total_chunks and chunk == chunk_size
+            and identity == _upload_identity(identifier))
+
+
+def _upload_chunk_arrived(state, chunk_number):
+    byte = state[_UPLOAD_STATE_HEADER.size + (chunk_number - 1) // 8]
+    return bool(byte & (1 << ((chunk_number - 1) % 8)))
+
+
+def _upload_missing_chunks(state, total_chunks):
+    return [n for n in range(1, total_chunks + 1) if not _upload_chunk_arrived(state, n)]
+
+
+def _file_md5(path, block_size=8 * 1024 * 1024):
+    """md5 of a file, read in blocks (so it also works on files far larger than memory)."""
+    digest = hashlib.md5()
+    with open(path, 'rb') as handle:
+        for block in iter(lambda: handle.read(block_size), b''):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+class InPlaceUploadHandler(getattr(du, 'HttpRequestHandler', object)):
+    """
+    Upload request handler that writes every chunk straight to its final position in the target file.
+
+    dash-uploader's default handler stores each chunk as a separate file and, once the last one has
+    arrived, copies them all into the final file before deleting them. This means that if running 
+    locally, an upload briefly needs about twice the file's size in free disk space, which is what 
+    makes multi-GB uploads fail on a nearly full disk. Writing in place needs the file's size once, 
+    and there is no merge step at the end.
+
+    The file is written as '<name>.uploading' and renamed once every chunk has been accounted for,
+    so a file that exists under its real name is always complete. Which chunks have arrived is
+    recorded on disk (see above) rather than in memory. Anything unexpected about a request falls
+    back to dash-uploader's own behaviour.
+    """
+
+    def post(self):
+        form = flask_request.values
+        chunk = flask_request.files.get('file')
+        try:
+            chunk_number = int(form.get('resumableChunkNumber'))
+            chunk_size = int(form.get('resumableChunkSize'))
+            total_size = int(form.get('resumableTotalSize'))
+            total_chunks = int(form.get('resumableTotalChunks'))
+            filename = os.path.basename(str(form.get('resumableFilename') or ''))
+            identifier = str(form.get('resumableIdentifier') or '')
+            upload_id = os.path.basename(str(form.get('upload_id') or ''))
+            if (chunk is None or not filename or chunk_number < 1 or chunk_size < 1
+                    or total_chunks < 1 or total_size < 1 or chunk_number > total_chunks):
+                raise ValueError('incomplete upload request')
+        except (TypeError, ValueError):
+            return super().post()  # not the request layout we expect: let dash-uploader handle it
+
+        try:
+            target_dir = os.path.join(UPLOAD_FOLDER, upload_id) if upload_id else UPLOAD_FOLDER
+            os.makedirs(target_dir, exist_ok=True)
+            final_path = os.path.join(target_dir, filename)
+            partial_path = final_path + '.uploading'
+            state_path = partial_path + '.chunks'
+            identity = identifier or filename
+
+            with _UPLOAD_PROGRESS_LOCK:
+                state = None
+                try:
+                    with open(state_path, 'rb') as handle:
+                        state = handle.read()
+                except OSError:
+                    state = None
+                # Carry on with a part-uploaded file only when the record on disk describes this
+                # exact file and the file it describes is still there at its full reserved size.
+                # Otherwise - a different file dropped into the same box, a leftover from an
+                # abandoned attempt, a cleared upload - start again from nothing.
+                resumable = (_upload_state_matches(state, total_size, total_chunks, chunk_size, identity)
+                             and os.path.exists(partial_path)
+                             and os.path.getsize(partial_path) == total_size)
+                if not resumable:
+                    for leftover in (partial_path, state_path):
+                        try:
+                            os.remove(leftover)
+                        except OSError:
+                            pass
+                    free = free_upload_space_bytes()
+                    if free is not None and free < total_size + 200 * 1024 * 1024:
+                        message = (f"Not enough free disk space for {filename}: {format_file_size(total_size)} "
+                                   f"needed, {format_file_size(free)} free in {UPLOAD_FOLDER}")
+                        print(f"[USER DATA] upload refused - {message}", flush=True)
+                        return message, 500
+                    with open(partial_path, 'wb') as handle:
+                        handle.truncate(total_size)  # reserve the whole file up front
+                    with open(state_path, 'wb') as handle:
+                        handle.write(_upload_state_blank(total_size, total_chunks, chunk_size, identity))
+                    print(f"[USER DATA] upload starting: {filename} "
+                          f"({format_file_size(total_size)}, {total_chunks} chunks)", flush=True)
+
+            # Every chunk but the last is exactly chunk_size long and the last one runs to the end of
+            # the file, so the number of bytes that should arrive is known before they do. A chunk of
+            # any other length was damaged on the way in (Werkzeug 3.1.4's multipart parser does this
+            # to binary data - see WERKZEUG_MULTIPART_BUG below) and must not be written as if it were
+            # fine: the file would keep its size and silently carry wrong bytes.
+            start = (chunk_number - 1) * chunk_size
+            expected = (total_size - start) if chunk_number == total_chunks else chunk_size
+            data = chunk.stream.read(expected + 1)
+            declared = form.get('resumableCurrentChunkSize')
+            if len(data) != expected or (declared is not None and str(declared).isdigit()
+                                         and int(declared) != expected):
+                message = (f"{filename}: chunk {chunk_number} of {total_chunks} arrived damaged "
+                           f"({len(data):,} bytes received{'+' if len(data) > expected else ''}, "
+                           f"{expected:,} expected); the upload was stopped. {WERKZEUG_MULTIPART_HINT}")
+                print(f"[USER DATA] upload failed - {message}", flush=True)
+                return message, 500
+            with open(partial_path, 'r+b') as handle:
+                handle.seek(start)
+                handle.write(data)
+
+            with _UPLOAD_PROGRESS_LOCK:
+                # Mark this chunk, then re-read the whole record: chunks may be in flight in
+                # parallel, so only what is on disk says whether the file is finished.
+                index = _UPLOAD_STATE_HEADER.size + (chunk_number - 1) // 8
+                bit = 1 << ((chunk_number - 1) % 8)
+                with open(state_path, 'r+b') as handle:
+                    handle.seek(index)
+                    current = handle.read(1)
+                    handle.seek(index)
+                    handle.write(bytes([(current[0] if current else 0) | bit]))
+                    handle.flush()
+                    os.fsync(handle.fileno())
+                with open(state_path, 'rb') as handle:
+                    state = handle.read()
+                missing = _upload_missing_chunks(state, total_chunks)
+                complete = not missing
+                if complete:
+                    try:
+                        os.remove(state_path)
+                    except OSError:
+                        pass
+
+            if not complete:
+                if chunk_number == total_chunks:
+                    # The browser has sent its last chunk and the file still has holes. Chunks can
+                    # legitimately arrive out of order, so this is not failed yet - but if the file
+                    # never appears, these are the chunks that went missing.
+                    shown = ', '.join(str(n) for n in missing[:10])
+                    more = f" (+{len(missing) - 10} more)" if len(missing) > 10 else ''
+                    print(f"[USER DATA] {filename}: last chunk in, still waiting for "
+                          f"{len(missing)}/{total_chunks} chunks: {shown}{more}", flush=True)
+                return filename
+
+            written = os.path.getsize(partial_path)
+            if written != total_size:
+                message = (f"{filename} assembled to {format_file_size(written)} but the browser sent "
+                           f"{format_file_size(total_size)}; the upload was not saved")
+                print(f"[USER DATA] upload failed - {message}", flush=True)
+                return message, 500
+            os.replace(partial_path, final_path)
+            # The checksum is logged so that a damaged upload can be told apart from a damaged
+            # source file at a glance: compare it with 'md5sum' on your own copy.
+            print(f"[USER DATA] upload complete: {final_path} "
+                  f"({format_file_size(total_size)}, md5 {_file_md5(final_path)})", flush=True)
+            return filename
+
+        except OSError as e:
+            print(f"[USER DATA] upload of {filename} failed: {e}", flush=True)
+            traceback.print_exc()
+            return f"Upload failed on the server: {e}", 500
+
+
+try:
+    cleanup_old_uploads(UPLOAD_FOLDER, max_age_hours=24)
+except Exception as e:
+    print(f"Could not clean up old uploads: {e}")
+
+try:
+    if not hasattr(du, 'HttpRequestHandler'):
+        raise TypeError('this dash-uploader version has no HttpRequestHandler to extend')
+    du.configure_upload(app, UPLOAD_FOLDER, use_upload_id=True, http_request_handler=InPlaceUploadHandler)
+except TypeError as e:
+    print(f"Using dash-uploader's default upload handling ({e})")
+    du.configure_upload(app, UPLOAD_FOLDER, use_upload_id=True)
 
 # CSS for styling components with responsive design
 app.index_string = '''
@@ -1093,6 +1460,20 @@ app.index_string = '''
 header = html.Div(className='app-header', children=[
     html.Img(src='/assets/Isoform-Gazer-telescope.png', className='app-header--logo'),
     html.Img(src='/assets/Isoform-Gazer-text.png', className='app-header--title'),
+    html.Div(className='mode-toggle-buttons', children=[
+        html.Button(
+            'Isoform Gazer Data',
+            id='mode-button-database',
+            className='mode-button mode-button-active',
+            n_clicks=0
+        ),
+        html.Button(
+            'Custom User Data',
+            id='mode-button-custom',
+            className='mode-button',
+            n_clicks=0
+        )
+    ]),
     html.A(
         href='https://github.com/daklab/IsoformGazer',
         target='_blank',
@@ -1107,13 +1488,20 @@ header = html.Div(className='app-header', children=[
 ###################################################################
 # ISOFORM MASTER TABLE 
 ###################################################################
+# Columns of the built-in (database) master tables. Kept as constants so they can be restored after
+# the tables were re-configured for custom user data (see control_custom_data_layout).
+ISOFORM_DB_COLUMNS = get_master_table_columns(db_path, table_name='isoforms')
+ISOFORM_DB_HIDDEN_COLUMNS = ['id', 'gene_id', 'gene_name', 'gene_potential', 'gene_perplexity',
+                             'gene_protein_category', 'gene_gencode_v46_basic_transcript_counts',
+                             'gene_average_tpm', 'gene_total_tpm', 'ptc_potential', 'ptc_perplexity',
+                             'ORF_potential', 'ORF_perplexity', 'ORF_expressed_samples', 'gene_expressed_samples']
+JUNCTION_DB_COLUMNS = get_master_table_columns(db_path, table_name='junctions')
+JUNCTION_DB_HIDDEN_COLUMNS = ['id', 'matched_transcript_ids']
+
 left_data_table = dash_table.DataTable(
     id='left_data_table',
-    columns=get_master_table_columns(db_path, table_name='isoforms'),
-    hidden_columns=['id', 'gene_id', 'gene_name', 'gene_potential', 'gene_perplexity', 
-                    'gene_protein_category', 'gene_gencode_v46_basic_transcript_counts', 
-                    'gene_average_tpm', 'gene_total_tpm', 'ptc_potential', 'ptc_perplexity', 
-                    'ORF_potential', 'ORF_perplexity', 'ORF_expressed_samples', 'gene_expressed_samples'],
+    columns=ISOFORM_DB_COLUMNS,
+    hidden_columns=ISOFORM_DB_HIDDEN_COLUMNS,
     data=[],
     editable=False,
     filter_action="custom",
@@ -1197,8 +1585,8 @@ left_data_table = dash_table.DataTable(
 ###################################################################
 right_data_table = dash_table.DataTable(
     id='right_data_table',
-    columns=get_master_table_columns(db_path, table_name='junctions'),
-    hidden_columns=['id', 'matched_transcript_ids'],
+    columns=JUNCTION_DB_COLUMNS,
+    hidden_columns=JUNCTION_DB_HIDDEN_COLUMNS,
     data=[],
     editable=False,
     filter_action="custom",
@@ -1359,6 +1747,63 @@ app.layout = html.Div(className='app-layout', children=[
                 ]),
                 dcc.Tab(label='Query', className='tab-1', value='tab-2', children=[
                     html.Div(className='control-tab', children=[
+                        # Custom User Data section (shown only in custom mode)
+                        html.Div(id='custom-mode-query-content', style={'display': 'none'}, children=[
+                            html.H2('Custom User Data', className='alignment-settings-section'),
+                            html.Div(className='app-controls-block', children=[
+                                html.Div(id='custom-mode-species-display', className='app-controls-desc',
+                                         children='',
+                                         style={'fontSize': '14px', 'fontWeight': '500', 'color': '#2E86C1',
+                                                'whiteSpace': 'pre-line'})
+                            ]),
+
+                            html.H2('Search by Gene', className='alignment-settings-section'),
+                            html.Div(className='app-controls-block', children=[
+                                dcc.Dropdown(
+                                    id='custom-mode-gene-dropdown',
+                                    options=[],
+                                    value=None,
+                                    placeholder='Type to search for a gene in your data...',
+                                    searchable=True,
+                                    clearable=False
+                                ),
+                                html.Div(className='app-controls-desc',
+                                         children='Select a gene from your uploaded data or type to search')
+                            ]),
+
+                            html.H3('Gene-Level Summary', className='summary-section-header'),
+                            html.Div(id='custom-gene-level-summary', className='summary-block', children=[
+                                html.P("Select a gene to view summary information", className='summary-placeholder')
+                            ]),
+
+                            html.H3('ORF-Level Summary', className='summary-section-header'),
+                            html.Div(id='custom-orf-level-summary', className='summary-block', children=[
+                                html.P("Select a gene to view summary information", className='summary-placeholder')
+                            ]),
+
+                            html.H2('Query by Value', className='alignment-settings-section'),
+                            html.Div(className='query-content', children=[
+                                html.P("You can query the master tables of your data to update the plots using the query boxes below each column header:"),
+                                html.Ul([
+                                    html.Li([html.Strong("Text columns: "), "Type text to match (comma-separate transcript or junction IDs to match several)"]),
+                                    html.Li([html.Strong("Numerical columns: "), "Use operators =, >, <, >=, and <= (e.g., '>5', '<=10')"])
+                                ]),
+                                html.P("You can apply multiple column filters simultaneously, then hit Apply Filters.")
+                            ]),
+
+                            html.H2('Upload Data', className='alignment-settings-section'),
+                            html.Div(className='app-controls-block', children=[
+                                html.Button('Upload New Data',
+                                            id='reopen-upload-modal-btn',
+                                            className='control-button',
+                                            style={'marginBottom': '10px'}),
+                                html.Div(className='app-controls-desc',
+                                         children='Replace the current upload with different files')
+                            ])
+                        ]),
+
+                        # Database Mode Content (shown only in database mode)
+                        html.Div(id='database-mode-query-content', children=[
                         html.H2('Species', className='alignment-settings-section'),
                         html.Div(className='app-controls-block', children=[
                             dcc.Dropdown(
@@ -1445,6 +1890,7 @@ app.layout = html.Div(className='app-layout', children=[
                                 ])
                             ])
                         ])
+                        ])  # Close database-mode-query-content div
                     ])
                 ]),
                 dcc.Tab(label='Custom', className='tab-1', value='tab-3', children=[
@@ -1505,7 +1951,7 @@ app.layout = html.Div(className='app-layout', children=[
                             ]),
                             html.Div(className='app-controls-desc', children='Toggle to hide junctions from the structure plot')
                         ]),
-                        html.Div(className='app-controls-block', children=[
+                        html.Div(id='color-junctions-by-psi-block', className='app-controls-block', children=[
                             html.Div(className='toggle-switch-row', children=[
                                 html.Div('Color by Average PSI', className='app-controls-name toggle-switch-label-wide'),
                                 daq.ToggleSwitch(
@@ -1518,7 +1964,7 @@ app.layout = html.Div(className='app-layout', children=[
                             ]),
                             html.Div(className='app-controls-desc', children='Color junctions by their average PSI (percent spliced in)')
                         ]),
-                        html.Div(className='app-controls-block', children=[
+                        html.Div(id='color-by-abundance-block', className='app-controls-block', children=[
                             html.Div(className='toggle-switch-row', children=[
                                 html.Div('Color by Abundance', className='app-controls-name toggle-switch-label-wide'),
                                 daq.ToggleSwitch(
@@ -1546,7 +1992,7 @@ app.layout = html.Div(className='app-layout', children=[
                                 ]),
                                 html.Div(id='tissue-dropdown-container', style={'marginTop': '10px', 'display': 'none'}, children=[
                                     html.Div(className='app-controls-block', children=[
-                                        html.Div('Select Tissue', className='app-controls-name'),
+                                        html.Div('Select Tissue', id='tissue-abundance-label', className='app-controls-name'),
                                         dcc.Dropdown(
                                             id='tissue-abundance-dropdown',
                                             className='app-controls-block-dropdown',
@@ -1554,7 +2000,7 @@ app.layout = html.Div(className='app-layout', children=[
                                             value=None,
                                             clearable=False
                                         ),
-                                        html.Div(className='app-controls-desc', children='Choose which tissue to color transcripts by')
+                                        html.Div(id='tissue-abundance-description', className='app-controls-desc', children='Choose which tissue to color transcripts by')
                                     ])
                                 ]),
                                 html.Div(id='organ-dropdown-container', style={'marginTop': '10px', 'display': 'none'}, children=[
@@ -1642,16 +2088,12 @@ app.layout = html.Div(className='app-layout', children=[
                             ]),
                             html.Div(className='app-controls-desc', children='Select whether to show Ratio, TPM, or log TPM values for the isoform clustergram')
                         ]),
-                        html.Div(className='app-controls-block', children=[
+                        html.Div(id='collapse-tissue-block', className='app-controls-block', children=[
                             html.Div(className='radio-items-row', children=[
                                 html.Div('Isoform Clustermap Sample Averaging', className='app-controls-name radio-items-label'),
                                 dcc.RadioItems(
                                     id='collapse-tissue-toggle',
-                                    options=[
-                                        {'label': 'By Replicate', 'value': 'replicate'},
-                                        {'label': 'By Tissue', 'value': 'tissue'},
-                                        {'label': 'None', 'value': 'all'}
-                                    ],
+                                    options=DATABASE_AVERAGING_OPTIONS,
                                     value='replicate',
                                     className='radio-items-inline'
                                 )
@@ -1660,7 +2102,7 @@ app.layout = html.Div(className='app-layout', children=[
                             'averaged across tissues, or not averaged (shows all samples). Averaging across replicates is recommended to reduce technical ' \
                             'noise while preserving true biological variation')
                         ]),
-                        html.Div(className='app-controls-block', children=[
+                        html.Div(id='show-labels-block', className='app-controls-block', children=[
                             html.Div(className='toggle-switch-row', children=[
                                 html.Div('Tissue Labels', className='app-controls-name toggle-switch-label-medium'),
                                 daq.ToggleSwitch(
@@ -1673,7 +2115,7 @@ app.layout = html.Div(className='app-layout', children=[
                             ]),
                             html.Div(className='app-controls-desc', children='Toggle tissue labels visibility on isoform clustergram')
                         ]),
-                        html.Div(className='app-controls-block', children=[
+                        html.Div(id='show-celltype-labels-block', className='app-controls-block', children=[
                             html.Div(className='toggle-switch-row', children=[
                                 html.Div('Cell Type Labels', className='app-controls-name toggle-switch-label-narrow-plus'),
                                 daq.ToggleSwitch(
@@ -1895,7 +2337,12 @@ app.layout = html.Div(className='app-layout', children=[
                 #####################################
                 html.Div(className='top-panel-container', children=[
                     html.Div(className='top-panel-with-header', children=[
-                        html.H2("Transcripts and Junctions Structure Plot", className='top-panel-header'),
+                        html.H2(id='structure-plot-header', className='top-panel-header', children=[
+                            "Transcripts and Junctions Structure Plot",
+                            # filled in for user data only: where the transcripts / junctions shown come from
+                            # (appears when hovering the header, see .structure-source-tooltip)
+                            html.Div(id='structure-plot-source-info', className='structure-source-tooltip')
+                        ]),
                         html.Div(id='top-panel-body', className='top-panel', children=[
                             html.Div(className='graph-wrapper', children=[
                                 # ATSE/Junction Structure Plot
@@ -1932,9 +2379,22 @@ app.layout = html.Div(className='app-layout', children=[
                                             html.Div(
                                                 className='junction-header-container',
                                                 children=[
+                                                    # title and the X on one line, X in the popup's top right corner
                                                     html.Div(
-                                                        className='junction-color-title',
-                                                        children='Junction Color'
+                                                        className='color-popup-title-row',
+                                                        children=[
+                                                            html.Div(
+                                                                className='junction-color-title',
+                                                                children='Junction Color'
+                                                            ),
+                                                            html.Button(
+                                                                '×',
+                                                                id='junction-color-close-btn',
+                                                                n_clicks=0,
+                                                                className='color-popup-close-btn',
+                                                                title='Close without changing the color'
+                                                            )
+                                                        ]
                                                     ),
                                                     html.Div(
                                                         className='junction-color-bar'
@@ -1981,7 +2441,10 @@ app.layout = html.Div(className='app-layout', children=[
                                         style={'display': 'none'}
                                     ),
                                     # Store for currently selected junction
-                                    dcc.Store(id='selected-junction-info', data={})
+                                    dcc.Store(id='selected-junction-info', data={}),
+                                    # structure-plot clicks that turned out NOT to be the first half of a double-click (see below)
+                                    dcc.Store(id='atse-map-single-click'),
+                                    dcc.Store(id='top-barplot-single-click'),
                                 ]),
                                 # Transcript Structure Plot (hidden by default)
                                 html.Div(id='top-transcript-structure-plot-container', className='barplot-container hidden', children=[
@@ -2015,9 +2478,22 @@ app.layout = html.Div(className='app-layout', children=[
                                         html.Div(
                                             className='junction-header-container',
                                             children=[
+                                                # title and the X on one line, X in the popup's top right corner
                                                 html.Div(
-                                                    className='junction-color-title',
-                                                    children='Transcript Color'
+                                                    className='color-popup-title-row',
+                                                    children=[
+                                                        html.Div(
+                                                            className='junction-color-title',
+                                                            children='Transcript Color'
+                                                        ),
+                                                        html.Button(
+                                                            '×',
+                                                            id='transcript-color-close-btn',
+                                                            n_clicks=0,
+                                                            className='color-popup-close-btn',
+                                                            title='Close without changing the color'
+                                                        )
+                                                    ]
                                                 ),
                                                 html.Div(
                                                     className='junction-color-bar'
@@ -2074,8 +2550,8 @@ app.layout = html.Div(className='app-layout', children=[
                 #####################################
                 # Data Panel 1: Isoform Data
                 #####################################
-                html.Div(className='panel-with-header', children=[
-                    html.H2("ENCODE4 BULK RNA-SEQ LONG-READ DATA", className='panel-header'),
+                html.Div(id='left-panel-wrapper', className='panel-with-header', children=[
+                    html.H2("ENCODE4 BULK RNA-SEQ LONG-READ DATA", id='left-panel-header', className='panel-header'),
                     html.Div(id='left-panel', className='panel', children=[
                         html.Div(className='graph-wrapper', children=[
                         html.Div(id='isoform-clustergram-container', className='heatmap-container', children=[
@@ -2119,8 +2595,8 @@ app.layout = html.Div(className='app-layout', children=[
                 #####################################
                 # Data Panel 2: Junction Data
                 #####################################
-                html.Div(className='panel-with-header', children=[
-                    html.H2("TABULA SAPIENS 2.0 PSEUDOBULKED SMART-SEQ2 SINGLE-CELL AND ALLEN BRAIN SINGLE NUCLEI FOR BRAIN DATA", className='panel-header'),
+                html.Div(id='right-panel-wrapper', className='panel-with-header', children=[
+                    html.H2("TABULA SAPIENS 2.0 PSEUDOBULKED SMART-SEQ2 SINGLE-CELL AND ALLEN BRAIN SINGLE NUCLEI FOR BRAIN DATA", id='right-panel-header', className='panel-header'),
                     html.Div(id='right-panel', className='panel', children=[
                         html.Div(className='graph-wrapper', children=[
                         html.Div(id='junction-clustergram-container', className='heatmap-container', children=[
@@ -2167,7 +2643,7 @@ app.layout = html.Div(className='app-layout', children=[
             #####################################
             # Master Tables Section (Outside Panels)
             #####################################
-            html.Div(className='tables-section', children=[
+            html.Div(id='tables-section', className='tables-section', children=[
                 html.Div(className='table-container', id='table1-container', children=[
                     html.Div(className='table-header-controls', children=[
                         html.Div(children=[
@@ -2320,6 +2796,24 @@ app.layout.children.extend([
     dcc.Store(id='gtf-hash-results-store', data=[]),
     dcc.Store(id='all-gene-options-store', data=get_all_gene_options(db_path)),
     dcc.Store(id='cache-used-store', data=cache_loaded_from_disk),
+    # User data stores for custom mode
+    dcc.Store(id='custom-mode-store', data='database'),  # 'database' or 'custom'
+    # The upload currently being visualized: file paths, dataset names and species (see UserDataset.from_upload)
+    dcc.Store(id='user-dataset-store', data={}),
+    # Files uploaded in the modal that have not been submitted yet
+    dcc.Store(id='pending-upload-store', data={}),
+    # Which upload slots currently show an invalid file (keeps Submit disabled)
+    dcc.Store(id='upload-slot-errors', data={}),
+    # The last successfully preprocessed upload (becomes the active dataset on 'Visualize Gene')
+    dcc.Store(id='processed-upload-store', data={}),
+    # Random id of the current set of upload widgets (keeps every browser session in its own upload folder)
+    dcc.Store(id='upload-session-store', data=''),
+    # Bumped whenever the data being displayed changes (new upload visualized / switch back to Isoform Gazer data)
+    dcc.Store(id='user-data-version-store', data=0),
+    # Written by control_custom_data_layout(); triggers configure_master_table_columns() as a second step
+    dcc.Store(id='user-layout-stage-store', data={}),
+    dcc.Store(id='previous-gene-selection-store', data=''),  # Isoform Gazer gene to restore when leaving custom mode
+    dcc.Store(id='user-data-preprocessing-status', data={'status': 'idle'}),  # idle | complete | error
     dcc.Interval(
         id='loading-delay-interval',
         interval=1000,
@@ -2327,7 +2821,137 @@ app.layout.children.extend([
         max_intervals=1,
         disabled=True
     ),
-    dcc.Interval(id='progress-update-interval', interval=50, n_intervals=0, disabled=False)
+    dcc.Interval(id='progress-update-interval', interval=50, n_intervals=0, disabled=False),
+
+    # Upload Data Modal: centered box on top of a backdrop that dims and blocks the rest of the application
+    html.Div(id='upload-modal-container', style={'display': 'none'}, children=[
+        # Backdrop
+        html.Div(id='upload-modal-backdrop', className='upload-modal-backdrop-custom'),
+
+        # Modal Content
+        html.Div(className='upload-modal-box', children=[
+            # Header with close button
+            html.Div(className='upload-modal-header', children=[
+                html.H2('Upload Data', className='upload-modal-title'),
+                html.Button('×', id='close-upload-modal-x', className='upload-modal-close-btn')
+            ]),
+
+            # Scrollable body
+            html.Div(className='upload-modal-body', children=[
+                # View 2: preprocessing in progress
+                html.Div(id='preprocessing-status-container', style={'display': 'none'}, children=[
+                    html.Div(className='upload-section', children=[
+                        html.H3('Processing Data...', className='upload-section-title'),
+                        html.Div(id='preprocessing-progress-text',
+                                 className='upload-modal-description',
+                                 children='Parsing and indexing your files...'),
+                        dbc.Progress(id='preprocessing-progress-bar',
+                                     value=0,
+                                     striped=True,
+                                     animated=True,
+                                     className='mb-3'),
+                        html.Div('NOTE: Large files may take a couple of minutes to process. '
+                                 'Please keep this window open during processing.',
+                                 className='upload-modal-description', style={'fontSize': '12px'}),
+                        # Polls the background preprocessing job while it is running
+                        dcc.Interval(id='preprocessing-interval', interval=1000, disabled=True)
+                    ])
+                ]),
+
+                # View 3: data summary + gene selection (after preprocessing)
+                html.Div(id='data-summary-container', style={'display': 'none'}, children=[
+                    html.Div(className='upload-section', children=[
+                        html.H3('Data Summary', className='upload-section-title'),
+                        html.Div(id='data-summary-stats', className='upload-modal-description', children=[])
+                    ])
+                ]),
+                html.Div(id='gene-selection-container', style={'display': 'none'}, children=[
+                    html.Div(className='upload-section', children=[
+                        html.H3('Select Gene to Visualize', className='upload-section-title'),
+                        html.P('Choose a gene from your uploaded data (type to search):', className='upload-modal-description'),
+                        dcc.Dropdown(
+                            id='user-data-gene-dropdown',
+                            options=[],
+                            placeholder='Type to search for a gene...',
+                            searchable=True,
+                            clearable=False,
+                            className='upload-dropdown'
+                        ),
+                        html.Div(style={'marginTop': '15px', 'display': 'flex', 'justifyContent': 'space-between'}, children=[
+                            html.Button('Upload Different Data', id='upload-different-data-btn',
+                                        className='upload-modal-btn upload-modal-btn-cancel'),
+                            html.Button('Visualize Gene', id='visualize-gene-button',
+                                        className='upload-modal-btn upload-modal-btn-apply',
+                                        disabled=True),
+                        ]),
+                    ])
+                ]),
+
+                # View 1: upload form
+                html.Div(id='upload-form-container', children=[
+                    html.P([
+                        "Upload your own data to visualize it! We support long-read data, short-read data, or both. ",
+                        "For each modality you want to view, a GTF is required and a counts matrix is optional ",
+                        "(it adds the clustergram, expression columns and perplexity)."
+                    ], className='upload-modal-description'),
+                    html.Details(style={'marginBottom': '12px', 'fontSize': '13px'}, children=[
+                        html.Summary('File format requirements', style={'cursor': 'pointer', 'fontWeight': '600'}),
+                        html.Ul(style={'marginTop': '8px'}, children=[
+                            html.Li("GTF (.gtf or .gtf.gz) with exon records carrying transcript_id and gene_id "
+                                    "(gene_name is used for the gene search when present)."),
+                            html.Li("Long-read counts matrix: tab- or comma-delimited (optionally gzipped). The first column "
+                                    "must be named transcript_id or isoform_id and contain the transcript IDs used in the GTF."),
+                            html.Li("Short-read counts matrix: junction-level is recommended. The first column must be named "
+                                    "junction_id and hold chr_start_end_strand IDs (strand + or -), with sample columns ending "
+                                    "in counts or psi. Either the intron's first and last base (as aligners such as STAR "
+                                    "report) or the flanking exon bases can be used as start and end; this is detected from "
+                                    "the GTF. Junctions that are in the matrix but not in the GTF are shown as novel, and "
+                                    "junctions of the GTF without reads are greyed out. A transcript-level matrix "
+                                    "(transcript_id first) also works: junction PSI is then derived from the transcript values."),
+                            html.Li("Sample columns are the ones whose names end in a count type: counts (raw counts, "
+                                    "normalized to counts per million for you), cpm or tpm. Name them "
+                                    "{sample_id}_{tissue}_rep{N}_{type}, where the tissue (any sample group: tissue, cell "
+                                    "line, condition) and the replicate number are both optional: "
+                                    "donor1_liver_rep1_TPM, ENCFF427JDY_HepG2_counts, donor1_rep2_cpm, HG00097_cpm. "
+                                    "Sample IDs may contain underscores; tissue names may not."),
+                            html.Li("Any column that does not end in a count type is ignored as annotation, so extra "
+                                    "columns such as hash_id or structural_category are fine. If a sample has both a raw "
+                                    "count and a cpm/tpm column, the normalized one is used."),
+                        ])
+                    ]),
+                    html.Div(id='upload-error-message'),
+
+                    # Species Selection
+                    html.Div(className='upload-section', children=[
+                        html.H3('Species', className='upload-section-title'),
+                        dcc.Dropdown(
+                            id='user-data-species-dropdown',
+                            options=[
+                                {'label': 'Human (GRCh38)', 'value': 'Human'},
+                                {'label': 'Mouse (GRCm38)', 'value': 'Mouse'}
+                            ],
+                            value='Human',
+                            searchable=False,
+                            clearable=False,
+                            className='upload-dropdown'
+                        ),
+                    ]),
+
+                    # Long-read / short-read upload widgets. Rendered by control_upload_modal() so that every
+                    # browser session gets its own upload folder and a fresh form for each new upload.
+                    html.Div(id='upload-form-dynamic', children=[]),
+                ])
+            ]),
+
+            # Footer with buttons
+            html.Div(className='upload-modal-footer', children=[
+                html.Button('Cancel', id='cancel-upload-modal', className='upload-modal-btn upload-modal-btn-cancel'),
+                html.Div(id='submit-button-container', style={'display': 'inline-block'}, children=[
+                    html.Button('Submit', id='submit-upload-modal', className='upload-modal-btn upload-modal-btn-apply', disabled=True),
+                ])
+            ])
+        ])
+    ])
 ])
 
 #######################################################################
@@ -2358,6 +2982,39 @@ def update_junction_color_store(color_value):
 
 
 #######################################################################
+# SINGLE CLICK vs DOUBLE CLICK ON THE STRUCTURE PLOTS
+#######################################################################
+# One click opens the colour picker, a double-click copies the hover text (assets/copy_on_doubleclick.js)
+# - never both. A click is therefore only passed on to the colour pickers once the double-click
+# window has gone by without a second press.
+for _structure_graph_id in ('atse-map', 'top-barplot'):
+    app.clientside_callback(
+        """
+        function(clickData) {
+            var noUpdate = window.dash_clientside.no_update;
+            if (!clickData || !clickData.points || !clickData.points.length) { return noUpdate; }
+            var startedAt = Date.now();
+            var waitMs = (window.igDoubleClickMs || 400) + 20;
+            return new Promise(function (resolve) {
+                setTimeout(function () {
+                    // forget the click, otherwise Dash ignores the next click on the same element
+                    // (it only reports clickData that changed)
+                    window.dash_clientside.set_props('GRAPH_ID', {clickData: null});
+                    var doubleClickAt = window.igLastDoubleClickAt || 0;
+                    // a double-click just before (this is its 2nd click) or just after (this was its 1st)
+                    if (doubleClickAt >= startedAt - 600) { resolve(noUpdate); return; }
+                    resolve(Object.assign({}, clickData, {clickedAt: startedAt}));
+                }, waitMs);
+            });
+        }
+        """.replace('GRAPH_ID', _structure_graph_id),
+        dash.dependencies.Output(f'{_structure_graph_id}-single-click', 'data'),
+        dash.dependencies.Input(_structure_graph_id, 'clickData'),
+        prevent_initial_call=True
+    )
+
+
+#######################################################################
 # INDIVIDUAL JUNCTION COLOR PICKER CALLBACKS
 #######################################################################
 @app.callback(
@@ -2365,7 +3022,7 @@ def update_junction_color_store(color_value):
      dash.dependencies.Output('junction-individual-color-picker', 'value'),
      dash.dependencies.Output('junction-color-picker-popup', 'style'),
      dash.dependencies.Output('transcript-color-picker-popup', 'style', allow_duplicate=True)],
-    [dash.dependencies.Input('atse-map', 'clickData')],
+    [dash.dependencies.Input('atse-map-single-click', 'data')],
     [dash.dependencies.State('individual-junction-colors', 'data'),
      dash.dependencies.State('junction-color-store', 'data'),
      dash.dependencies.State('viewport-dimensions', 'data')],
@@ -2545,8 +3202,8 @@ def reset_click_data(apply_clicks, reset_clicks):
      dash.dependencies.Output('transcript-individual-color-picker', 'value'),
      dash.dependencies.Output('transcript-color-picker-popup', 'style'),
      dash.dependencies.Output('junction-color-picker-popup', 'style', allow_duplicate=True)],
-    [dash.dependencies.Input('atse-map', 'clickData'),
-     dash.dependencies.Input('top-barplot', 'clickData')],
+    [dash.dependencies.Input('atse-map-single-click', 'data'),
+     dash.dependencies.Input('top-barplot-single-click', 'data')],
     [dash.dependencies.State('individual-transcript-colors', 'data'),
      dash.dependencies.State('exon-color-store', 'data'),
      dash.dependencies.State('viewport-dimensions', 'data')],
@@ -2564,9 +3221,9 @@ def handle_transcript_click(atse_clickData, transcript_clickData, individual_col
 
     triggered_id = callback_context.triggered[0]['prop_id'].split('.')[0]
 
-    if triggered_id == 'atse-map':
+    if triggered_id == 'atse-map-single-click':
         clickData = atse_clickData
-    elif triggered_id == 'top-barplot':
+    elif triggered_id == 'top-barplot-single-click':
         clickData = transcript_clickData
     else:
         raise PreventUpdate
@@ -2864,14 +3521,20 @@ def update_progress_bar(progress):
      dash.dependencies.Output('left-table-error-popup', 'children'),
      dash.dependencies.Output('left-table-validation-store', 'data')],
     [dash.dependencies.Input('left_data_table', 'filter_query')],
+    [dash.dependencies.State('custom-mode-store', 'data'),
+     dash.dependencies.State('user-dataset-store', 'data')],
     prevent_initial_call=True
 )
-def validate_left_table_filters(current_filter_query):
+def validate_left_table_filters(current_filter_query, custom_mode, user_dataset_data):
     """Validate isoform table filters and store validation results"""
     if not current_filter_query:
         return {'display': 'none'}, [], {'valid': True, 'errors': {}, 'query': ''}
-    
-    is_valid, errors = validate_filter_input(db_path, 'isoforms', current_filter_query)
+
+    if custom_mode == 'custom':
+        # User data: validate against the columns of the uploaded dataset's table
+        is_valid, errors = validate_user_table_filter(user_dataset_data, 'isoforms', current_filter_query)
+    else:
+        is_valid, errors = validate_filter_input(db_path, 'isoforms', current_filter_query)
     
     if not is_valid:
         error_messages = []
@@ -2892,14 +3555,20 @@ def validate_left_table_filters(current_filter_query):
      dash.dependencies.Output('right-table-error-popup', 'children'),
      dash.dependencies.Output('right-table-validation-store', 'data')],
     [dash.dependencies.Input('right_data_table', 'filter_query')],
+    [dash.dependencies.State('custom-mode-store', 'data'),
+     dash.dependencies.State('user-dataset-store', 'data')],
     prevent_initial_call=True
 )
-def validate_right_table_filters(current_filter_query):
+def validate_right_table_filters(current_filter_query, custom_mode, user_dataset_data):
     """Validate junction table filters and store validation results"""
     if not current_filter_query:
         return {'display': 'none'}, [], {'valid': True, 'errors': {}, 'query': ''}
-    
-    is_valid, errors = validate_filter_input(db_path, 'junctions', current_filter_query)
+
+    if custom_mode == 'custom':
+        # User data: validate against the columns of the uploaded dataset's table
+        is_valid, errors = validate_user_table_filter(user_dataset_data, 'junctions', current_filter_query)
+    else:
+        is_valid, errors = validate_filter_input(db_path, 'junctions', current_filter_query)
     
     if not is_valid:
         error_messages = []
@@ -2922,11 +3591,12 @@ def validate_right_table_filters(current_filter_query):
     dash.dependencies.Output('left-table-applied-filter-store', 'data'),
     [dash.dependencies.Input('apply-left-filters', 'n_clicks'),
      dash.dependencies.Input('clear-left-filters', 'n_clicks'),
-     dash.dependencies.Input('gene-search-dropdown', 'value')],
+     dash.dependencies.Input('gene-search-dropdown', 'value'),
+     dash.dependencies.Input('user-data-version-store', 'data')],
     [dash.dependencies.State('left_data_table', 'filter_query'),
      dash.dependencies.State('left-table-validation-store', 'data')]
 )
-def apply_left_filter_store(apply_clicks, clear_clicks, selected_gene, current_filter, validation_data):
+def apply_left_filter_store(apply_clicks, clear_clicks, selected_gene, data_version, current_filter, validation_data):
     """Apply or clear filters for left table - updates the applied filter store"""
     ctx = dash.callback_context
     if not ctx.triggered:
@@ -2934,8 +3604,8 @@ def apply_left_filter_store(apply_clicks, clear_clicks, selected_gene, current_f
 
     trigger_id = ctx.triggered[0]['prop_id'].split('.')[0]
 
-    # Clear filters when gene changes or clear button clicked
-    if trigger_id == 'gene-search-dropdown' or trigger_id == 'clear-left-filters':
+    # Clear filters when gene / displayed dataset changes or clear button clicked
+    if trigger_id in ('gene-search-dropdown', 'user-data-version-store', 'clear-left-filters'):
         return ''
 
     # Apply current filter when apply button clicked (only if valid)
@@ -2952,11 +3622,12 @@ def apply_left_filter_store(apply_clicks, clear_clicks, selected_gene, current_f
     dash.dependencies.Output('right-table-applied-filter-store', 'data'),
     [dash.dependencies.Input('apply-right-filters', 'n_clicks'),
      dash.dependencies.Input('clear-right-filters', 'n_clicks'),
-     dash.dependencies.Input('gene-search-dropdown', 'value')],
+     dash.dependencies.Input('gene-search-dropdown', 'value'),
+     dash.dependencies.Input('user-data-version-store', 'data')],
     [dash.dependencies.State('right_data_table', 'filter_query'),
      dash.dependencies.State('right-table-validation-store', 'data')]
 )
-def apply_right_filter_store(apply_clicks, clear_clicks, selected_gene, current_filter, validation_data):
+def apply_right_filter_store(apply_clicks, clear_clicks, selected_gene, data_version, current_filter, validation_data):
     """Apply or clear filters for right table - updates the applied filter store"""
     ctx = dash.callback_context
     if not ctx.triggered:
@@ -2964,7 +3635,7 @@ def apply_right_filter_store(apply_clicks, clear_clicks, selected_gene, current_
 
     trigger_id = ctx.triggered[0]['prop_id'].split('.')[0]
 
-    if trigger_id == 'gene-search-dropdown' or trigger_id == 'clear-right-filters':
+    if trigger_id in ('gene-search-dropdown', 'user-data-version-store', 'clear-right-filters'):
         return ''
 
     if trigger_id == 'apply-right-filters':
@@ -3015,14 +3686,24 @@ def hide_loading_screen(isoform_data, junction_data, timer_intervals, loading_co
      dash.dependencies.Input('gene-search-dropdown', 'value'),
      dash.dependencies.Input('left-table-applied-filter-store', 'data'),
      dash.dependencies.Input('right-table-applied-filter-store', 'data'),
-     dash.dependencies.Input('species-dropdown', 'value')]
+     dash.dependencies.Input('species-dropdown', 'value')],
+    [dash.dependencies.State('custom-mode-store', 'data')]
 )
-def update_filtered_data_stores(isoform_full_data, junction_full_data, selected_gene, isoform_filter_query, junction_filter_query, species):
+def update_filtered_data_stores(isoform_full_data, junction_full_data, selected_gene, isoform_filter_query, junction_filter_query, species, custom_mode):
     """Store ALL filtered transcript/junction IDs from FULL datasets with transcript-based junction filtering"""
 
     try:
         has_isoform_filters = bool(isoform_filter_query and isoform_filter_query.strip())
         has_junction_filters = bool(junction_filter_query and junction_filter_query.strip())
+
+        # User data: the full-data stores already hold the filtered rows of the upload, so the bidirectional
+        # filtering is done in memory (junctions are linked to isoforms through matched_transcript_ids)
+        if custom_mode == 'custom':
+            isoform_ids, junction_ids = cross_filter_rows(isoform_full_data, junction_full_data,
+                                                          has_isoform_filters, has_junction_filters)
+            print(f"[USER DATA] filtered stores for {selected_gene}: {len(isoform_ids)} isoforms, "
+                  f"{len(junction_ids)} junctions", flush=True)
+            return isoform_ids, junction_ids
 
         filtered_transcript_ids = []
         if isoform_full_data:
@@ -3083,12 +3764,13 @@ def update_filtered_data_stores(isoform_full_data, junction_full_data, selected_
      dash.dependencies.Output('right_data_table', 'filter_query', allow_duplicate=True)],
     [dash.dependencies.Input('clear-left-filters', 'n_clicks'),
      dash.dependencies.Input('clear-right-filters', 'n_clicks'),
-     dash.dependencies.Input('gene-search-dropdown', 'value')],
+     dash.dependencies.Input('gene-search-dropdown', 'value'),
+     dash.dependencies.Input('user-data-version-store', 'data')],
     [dash.dependencies.State('left_data_table', 'filter_query'),
      dash.dependencies.State('right_data_table', 'filter_query')],
     prevent_initial_call=True
 )
-def clear_filter_inputs(left_clicks, right_clicks, selected_gene, left_filter, right_filter):
+def clear_filter_inputs(left_clicks, right_clicks, selected_gene, data_version, left_filter, right_filter):
     """Clear the filter input fields when clear buttons are clicked or gene changes"""
     ctx = dash.callback_context
     if not ctx.triggered:
@@ -3102,7 +3784,7 @@ def clear_filter_inputs(left_clicks, right_clicks, selected_gene, left_filter, r
     elif button_id == 'clear-right-filters':
         return left_filter, ''
 
-    elif button_id == 'gene-search-dropdown':
+    elif button_id in ('gene-search-dropdown', 'user-data-version-store'):
         return '', ''
 
     return left_filter, right_filter
@@ -3249,6 +3931,12 @@ def reset_custom_settings_on_gene_change(selected_gene):
 ######################################################################
 # SUMMARY BLOCK CALLBACKS
 ######################################################################
+def protein_category_label(val):
+    """'Gene Protein Categories:' when a gene has several (';'-separated) categories, singular otherwise."""
+    categories = [cat.strip() for cat in str(val).split(';') if cat.strip()] if val is not None else []
+    return 'Gene Protein Categories:' if len(categories) > 1 else 'Gene Protein Category:'
+
+
 def format_protein_category(val):
     if val is None:
         return html.Span("N/A", className='summary-value')
@@ -3283,10 +3971,19 @@ def format_value(val, field_name=None):
     [dash.dependencies.Output('gene-level-summary', 'children'),
      dash.dependencies.Output('orf-level-summary', 'children')],
     [dash.dependencies.Input('gene-search-dropdown', 'value'),
-     dash.dependencies.Input('species-dropdown', 'value')]
+     dash.dependencies.Input('species-dropdown', 'value')],
+    [dash.dependencies.State('custom-mode-store', 'data')]
 )
-def update_summary_blocks(selected_gene, species):
+def update_summary_blocks(selected_gene, species, custom_mode):
     """Update Gene-Level and ORF-Level summary blocks based on selected gene"""
+
+    # In custom mode, summary blocks not yet implemented for user data
+    if custom_mode == 'custom':
+        return (
+            [html.P("Summary information not available for custom data", className='summary-placeholder')],
+            [html.P("Summary information not available for custom data", className='summary-placeholder')]
+        )
+
     if not selected_gene:
         return (
             [html.P("Select a gene to view summary information", className='summary-placeholder')],
@@ -3362,7 +4059,7 @@ def update_summary_blocks(selected_gene, species):
         if species != "Mouse" and gene_protein_category is not None:
             gene_summary.append(
                 html.Div(className='summary-item', children=[
-                    html.Span('Gene Protein Category:', className='summary-label'),
+                    html.Span(protein_category_label(gene_protein_category), className='summary-label'),
                     format_protein_category(gene_protein_category)
                 ])
             )
@@ -3428,10 +4125,16 @@ def update_summary_blocks(selected_gene, species):
     [dash.dependencies.Input('left_data_table', 'sort_by'),
      dash.dependencies.Input('left-table-applied-filter-store', 'data'),
      dash.dependencies.Input('gene-search-dropdown', 'value'),
-     dash.dependencies.Input('species-dropdown', 'value')]
+     dash.dependencies.Input('species-dropdown', 'value'),
+     dash.dependencies.Input('user-data-version-store', 'data')],
+    [dash.dependencies.State('custom-mode-store', 'data')]
 )
-def update_isoform_full_data_store(sort_by, filter_query, selected_gene, species):
+def update_isoform_full_data_store(sort_by, filter_query, selected_gene, species, data_version, custom_mode):
     """Query database and store full isoform data (filtered by applied filter only)"""
+
+    # In custom mode, user data is handled by prepare_user_data_for_master_tables callback
+    if custom_mode == 'custom':
+        raise PreventUpdate
 
     table_prefix = get_table_prefix(species)
     table_name = f'{table_prefix}isoforms'
@@ -3512,10 +4215,16 @@ def update_isoform_table_display(page_current, page_size, isoform_full_data, fil
     [dash.dependencies.Input('right_data_table', 'sort_by'),
      dash.dependencies.Input('right-table-applied-filter-store', 'data'),
      dash.dependencies.Input('gene-search-dropdown', 'value'),
-     dash.dependencies.Input('species-dropdown', 'value')]
+     dash.dependencies.Input('species-dropdown', 'value'),
+     dash.dependencies.Input('user-data-version-store', 'data')],
+    [dash.dependencies.State('custom-mode-store', 'data')]
 )
-def update_junction_full_data_store(sort_by, filter_query, selected_gene, species):
+def update_junction_full_data_store(sort_by, filter_query, selected_gene, species, data_version, custom_mode):
     """Query database and store full junction data (filtered by applied filter only)"""
+
+    # In custom mode, user data is handled by prepare_user_data_for_master_tables callback
+    if custom_mode == 'custom':
+        raise PreventUpdate
 
     table_prefix = get_table_prefix(species)
     table_name = f'{table_prefix}junctions'
@@ -3596,6 +4305,10 @@ def update_junction_table_display(page_current, page_size, junction_full_data, f
 ######################################################################
 @app.callback(
     [dash.dependencies.Output('bar-height-slider', 'value'),
+     dash.dependencies.Output('bar-height-slider', 'min'),
+     dash.dependencies.Output('bar-height-slider', 'max'),
+     dash.dependencies.Output('bar-height-slider', 'step'),
+     dash.dependencies.Output('bar-height-slider', 'marks'),
      dash.dependencies.Output('left-panel', 'style', allow_duplicate=True),
      dash.dependencies.Output('right-panel', 'style', allow_duplicate=True),
      dash.dependencies.Output('isoform-clustergram-container', 'style', allow_duplicate=True),
@@ -3604,18 +4317,47 @@ def update_junction_table_display(page_current, page_size, junction_full_data, f
      dash.dependencies.Input('filtered-isoform-store', 'data'),
      dash.dependencies.Input('filtered-junction-store', 'data'),
      dash.dependencies.Input('clustergram-height-slider', 'value'),
-     dash.dependencies.Input('species-dropdown', 'value')],
-    [dash.dependencies.State('bar-height-slider', 'value')],
+     dash.dependencies.Input('species-dropdown', 'value'),
+     dash.dependencies.Input('hide-junctions-toggle', 'value')],
+    [dash.dependencies.State('bar-height-slider', 'value'),
+     dash.dependencies.State('custom-mode-store', 'data'),
+     dash.dependencies.State('user-dataset-store', 'data')],
     prevent_initial_call=True
 )
-def update_dynamic_height_and_panels(selected_gene, filtered_isoform_ids, filtered_junction_ids, clustergram_height, species, current_height):
+def update_dynamic_height_and_panels(selected_gene, filtered_isoform_ids, filtered_junction_ids, clustergram_height, species, hide_junctions, current_height, custom_mode, user_dataset_data):
     """Calculate unified height for both plots and update slider and panels when gene changes"""
+    builtin_slider = (BUILTIN_HEIGHT_SLIDER['min'], BUILTIN_HEIGHT_SLIDER['max'],
+                      BUILTIN_HEIGHT_SLIDER['step'], BUILTIN_HEIGHT_SLIDER['marks'])
+    triggered = {item['prop_id'].split('.')[0] for item in (callback_context.triggered or [])}
+    if custom_mode != 'custom' and triggered == {'hide-junctions-toggle'}:
+        raise PreventUpdate  # for the built-in data the toggle never changed the slider or the panels
+
     if not selected_gene:
         panel_height = max(clustergram_height + 108, 1075)
         left_panel_style = {'height': f'{panel_height}px', 'minHeight': f'{panel_height}px', 'flex': '1'}
         right_panel_style = {'height': f'{panel_height}px', 'minHeight': f'{panel_height}px', 'flex': '1.2'}
         container_style = {'height': f'{clustergram_height}px', 'minHeight': f'{clustergram_height}px'}
-        return current_height, left_panel_style, right_panel_style, container_style, container_style
+        return (current_height,) + builtin_slider + (left_panel_style, right_panel_style, container_style, container_style)
+
+    if custom_mode == 'custom':
+        # User data: the structure plot and each clustergram are sized independently, each from its own
+        # number of rows, and the 'Plot Height' slider is rescaled around the structure plot's height.
+        try:
+            default_height = user_structure_height(user_dataset_data, selected_gene, not hide_junctions,
+                                                   filtered_isoform_ids, filtered_junction_ids)
+            slider = structure_height_slider(default_height)
+            value = slider['value']
+            if triggered == {'clustergram-height-slider'} and current_height in slider['marks']:
+                value = current_height  # only the clustergrams changed: keep the height the user picked
+            print(f"[USER DATA] plot heights for {selected_gene}: structure {default_height}px "
+                  f"(slider {slider['min']}-{slider['max']} in steps of {slider['step']})", flush=True)
+            return ((value, slider['min'], slider['max'], slider['step'], slider['marks'])
+                    + user_panel_styles(user_dataset_data, selected_gene, clustergram_height,
+                                         filtered_isoform_ids, filtered_junction_ids))
+        except Exception as e:
+            print(f"Error calculating user data plot heights: {e}")
+            traceback.print_exc()
+            raise PreventUpdate
 
     try:
         filtered_ids = [int(id) for id in filtered_isoform_ids] if filtered_isoform_ids else []
@@ -3625,11 +4367,11 @@ def update_dynamic_height_and_panels(selected_gene, filtered_isoform_ids, filter
         # Calculate unified height for structure plots based on both transcript and junction data: use max height from either
         calculated_height = calculate_unified_plot_height(transcript_data, gene_data)
 
-        if abs(calculated_height - current_height) < 100:
-            calculated_height = current_height
-
         num_transcripts = transcript_data['id'].nunique() if not transcript_data.empty else 0
         num_junctions = len(gene_data.get('junctions', [])) if gene_data and not gene_data.get('error') else 0
+
+        if abs(calculated_height - current_height) < 100:
+            calculated_height = current_height
 
         min_isoform_height = calculate_clustergram_min_height(num_transcripts, base_height=750) if num_transcripts > 0 else 750
         min_junction_height = calculate_clustergram_min_height(num_junctions, base_height=750) if num_junctions > 0 else 750
@@ -3658,7 +4400,7 @@ def update_dynamic_height_and_panels(selected_gene, filtered_isoform_ids, filter
             'minHeight': f'{actual_clustergram_height}px'
         }
 
-        return calculated_height, left_panel_style, right_panel_style, container_style, container_style
+        return (calculated_height,) + builtin_slider + (left_panel_style, right_panel_style, container_style, container_style)
 
     except Exception as e:
         print(f"Error calculating dynamic height: {e}")
@@ -3667,7 +4409,7 @@ def update_dynamic_height_and_panels(selected_gene, filtered_isoform_ids, filter
         right_panel_style = {'height': f'{panel_height}px', 'minHeight': f'{panel_height}px', 'flex': '1.2'}
         container_style = {'height': f'{clustergram_height}px', 'minHeight': f'{clustergram_height}px'} if clustergram_height else {'height': '1012px', 'minHeight': '1012px'}
 
-        return current_height, left_panel_style, right_panel_style, container_style, container_style
+        return (current_height,) + builtin_slider + (left_panel_style, right_panel_style, container_style, container_style)
 
 
 ######################################################################
@@ -3683,10 +4425,19 @@ def update_dynamic_height_and_panels(selected_gene, filtered_isoform_ids, filter
      dash.dependencies.Input('filtered-isoform-store', 'data'),
      dash.dependencies.Input('filtered-junction-store', 'data'),
      dash.dependencies.Input('species-dropdown', 'value')],
+    [dash.dependencies.State('custom-mode-store', 'data'),
+     dash.dependencies.State('user-dataset-store', 'data')],
     prevent_initial_call=True
 )
-def adjust_panel_heights(clustergram_height, selected_gene, filtered_isoform_ids, filtered_junction_ids, species):
+def adjust_panel_heights(clustergram_height, selected_gene, filtered_isoform_ids, filtered_junction_ids, species, custom_mode, user_dataset_data):
     """Adjust panel heights based on clustergram height slider and gene data"""
+
+    if selected_gene and custom_mode == 'custom':
+        try:
+            return user_panel_styles(user_dataset_data, selected_gene, clustergram_height,
+                                         filtered_isoform_ids, filtered_junction_ids)
+        except Exception as e:
+            print(f"Error calculating user data panel heights: {e}")
 
     if not selected_gene:
         panel_height = clustergram_height + 108
@@ -3694,12 +4445,15 @@ def adjust_panel_heights(clustergram_height, selected_gene, filtered_isoform_ids
         container_height = clustergram_height
     else:
         try:
-            filtered_ids = [int(id) for id in filtered_isoform_ids] if filtered_isoform_ids else []
-            transcript_data = process_transcript_structure(db_path, selected_gene, filtered_ids, species)
-            gene_data = process_gene_atse_data(selected_gene, db_path, filtered_junction_ids, species)
+            if custom_mode == 'custom':
+                _, num_transcripts, num_junctions = get_user_plot_dimensions(user_dataset_data, selected_gene)
+            else:
+                filtered_ids = [int(id) for id in filtered_isoform_ids] if filtered_isoform_ids else []
+                transcript_data = process_transcript_structure(db_path, selected_gene, filtered_ids, species)
+                gene_data = process_gene_atse_data(selected_gene, db_path, filtered_junction_ids, species)
 
-            num_transcripts = transcript_data['id'].nunique() if not transcript_data.empty else 0
-            num_junctions = len(gene_data.get('junctions', [])) if gene_data and not gene_data.get('error') else 0
+                num_transcripts = transcript_data['id'].nunique() if not transcript_data.empty else 0
+                num_junctions = len(gene_data.get('junctions', [])) if gene_data and not gene_data.get('error') else 0
 
             min_isoform_height = calculate_clustergram_min_height(num_transcripts, base_height=750) if num_transcripts > 0 else 750
             min_junction_height = calculate_clustergram_min_height(num_junctions, base_height=750) if num_junctions > 0 else 750
@@ -3753,13 +4507,47 @@ def adjust_panel_heights(clustergram_height, selected_gene, filtered_isoform_ids
      dash.dependencies.Input('linkage-method-dropdown', 'value'),
      dash.dependencies.Input('filtered-isoform-store', 'data'),
      dash.dependencies.Input('gridlines-toggle', 'value'),
-     dash.dependencies.Input('species-dropdown', 'value')]
+     dash.dependencies.Input('species-dropdown', 'value'),
+     dash.dependencies.Input('user-data-version-store', 'data')],
+    [dash.dependencies.State('custom-mode-store', 'data'),
+     dash.dependencies.State('user-dataset-store', 'data')]
 )
 def update_junction_clustergram(selected_gene, colorscale,
                                 filtered_junction_ids, show_celltype_labels, clustergram_height,
-                                distance_metric, linkage_method, filtered_isoform_ids, show_gridlines, species):
+                                distance_metric, linkage_method, filtered_isoform_ids, show_gridlines, species,
+                                data_version, custom_mode, user_dataset_data):
     """Update junction visualization based on gene selection and filtering"""
 
+    # Handle custom user data mode: junction PSI clustergram of the uploaded short-read data
+    if custom_mode == 'custom':
+        config = user_plot_config(f'{clean_gene_filename(selected_gene)}_user_short_read_clustergram', heatmap=True)
+        try:
+            dataset = get_user_dataset(user_dataset_data)
+            if dataset is None or not dataset.has_shortread_counts:
+                return create_empty_clustergram_message("No short-read counts matrix uploaded"), config
+
+            started = time.time()
+            fig = create_user_data_clustergram(
+                dataset,
+                selected_gene,
+                modality=SHORTREAD,
+                colorscale=colorscale,
+                height=get_user_clustergram_height(user_dataset_data, selected_gene, clustergram_height, SHORTREAD,
+                                                   filtered_junction_ids),
+                distance_metric=distance_metric,
+                linkage_method=linkage_method,
+                show_labels=show_celltype_labels and user_control_capabilities(dataset)['shortread_tissues'],
+                show_gridlines=show_gridlines,
+                junction_ids=filtered_junction_ids
+            )
+            log_user_data('short-read clustergram', selected_gene, started)
+            return fig, config
+        except Exception as e:
+            print(f"Error creating user junction clustergram: {e}")
+            traceback.print_exc()
+            return create_empty_clustergram_message(f"Error loading user data: {str(e)}"), config
+
+    # Database mode - existing logic
     if selected_gene:
         try:
             filtered_ids = [int(id) for id in filtered_isoform_ids] if filtered_isoform_ids else []
@@ -3883,13 +4671,51 @@ def update_junction_clustergram(selected_gene, colorscale,
      dash.dependencies.Input('linkage-method-dropdown', 'value'),
      dash.dependencies.Input('filtered-junction-store', 'data'),
      dash.dependencies.Input('gridlines-toggle', 'value'),
-     dash.dependencies.Input('species-dropdown', 'value')]
+     dash.dependencies.Input('species-dropdown', 'value'),
+     dash.dependencies.Input('user-data-version-store', 'data')],
+    [dash.dependencies.State('custom-mode-store', 'data'),
+     dash.dependencies.State('user-dataset-store', 'data')]
 )
 def update_isoform_heatmap(selected_gene, colorscale, data_type_selection,
                           show_labels, collapse_mode, filtered_transcript_ids,
                           clustergram_height, distance_metric, linkage_method, filtered_junction_ids,
-                          show_gridlines, species):
+                          show_gridlines, species, data_version, custom_mode, user_dataset_data):
     """Update isoform clustergram with unified height based on both isoform and junction data"""
+
+    # Handle custom user data mode: isoform expression clustergram of the uploaded long-read data
+    if custom_mode == 'custom':
+        config = user_plot_config(f'{clean_gene_filename(selected_gene)}_user_long_read_clustergram', heatmap=True)
+        try:
+            dataset = get_user_dataset(user_dataset_data)
+            if dataset is None or not dataset.has_longread_counts:
+                return create_empty_clustergram_message("No long-read counts matrix uploaded"), config
+            capabilities = user_control_capabilities(dataset)
+
+            started = time.time()
+            fig = create_user_data_clustergram(
+                dataset,
+                selected_gene,
+                modality=LONGREAD,
+                colorscale=colorscale,
+                height=get_user_clustergram_height(user_dataset_data, selected_gene, clustergram_height, LONGREAD,
+                                                   filtered_transcript_ids),
+                distance_metric=distance_metric,
+                linkage_method=linkage_method,
+                show_labels=show_labels and capabilities['longread_tissues'],
+                show_gridlines=show_gridlines,
+                data_type=data_type_selection or 'tpm',
+                # only the kinds of averaging the sample column names support
+                average_by=collapse_mode if collapse_mode in capabilities['averaging'] else None,
+                transcript_row_ids=filtered_transcript_ids
+            )
+            log_user_data('long-read clustergram', selected_gene, started)
+            return fig, config
+        except Exception as e:
+            print(f"Error creating user data clustergram: {e}")
+            traceback.print_exc()
+            return create_empty_clustergram_message(f"Error loading user data: {str(e)}"), config
+
+    # Database mode - existing logic
     # Return empty figure if no gene selected
     if not selected_gene:
         empty_fig = go.Figure()
@@ -4046,14 +4872,52 @@ def update_isoform_heatmap(selected_gene, colorscale, data_type_selection,
      dash.dependencies.Input('organ-abundance-dropdown', 'value'),
      dash.dependencies.Input('individual-junction-colors', 'data'),
      dash.dependencies.Input('individual-transcript-colors', 'data'),
-     dash.dependencies.Input('species-dropdown', 'value')]
+     dash.dependencies.Input('species-dropdown', 'value'),
+     dash.dependencies.Input('user-data-version-store', 'data')],
+    [dash.dependencies.State('custom-mode-store', 'data'),
+     dash.dependencies.State('user-dataset-store', 'data')]
 )
 def update_atse_visualization(selected_gene, filtered_junction_ids, filtered_transcript_ids,
                               plot_height, exon_color, junction_color, isoform_filter_query,
                               validation_data, color_junctions_by_psi, color_by_abundance,
                               structure_colorscale, abundance_type, tissue_name, organ_name,
-                              individual_junction_colors, individual_transcript_colors, species):
+                              individual_junction_colors, individual_transcript_colors, species,
+                              data_version, custom_mode, user_dataset_data):
     """Update ATSE splice junction visualization with filtered data"""
+
+    # Handle custom user data mode: transcripts of the upload plus its junctions (short-read GTF junctions when
+    # uploaded, otherwise junctions imputed from the long-read transcripts and flagged as GENCODE-annotated or novel)
+    if custom_mode == 'custom':
+        config = user_plot_config(f'{clean_gene_filename(selected_gene)}_user_structure_plot')
+        try:
+            dataset = get_user_dataset(user_dataset_data)
+            started = time.time()
+            fig = create_user_data_structure_plot(
+                dataset,
+                selected_gene,
+                plot_height=user_plot_height(user_dataset_data, selected_gene, plot_height, True,
+                                             filtered_transcript_ids, filtered_junction_ids),
+                exon_color=exon_color,
+                junction_color=junction_color,
+                show_junctions=True,
+                transcript_row_ids=filtered_transcript_ids,
+                junction_ids=filtered_junction_ids,
+                color_by_abundance=color_by_abundance,
+                color_junctions_by_psi=color_junctions_by_psi,
+                colorscale=structure_colorscale,
+                reference=get_reference_gene_annotation(selected_gene, dataset.species) if dataset else None,
+                abundance_type=abundance_type,
+                tissue_name=tissue_name,
+                individual_transcript_colors=individual_transcript_colors,
+                individual_junction_colors=individual_junction_colors
+            )
+            log_user_data('structure plot (with junctions)', selected_gene, started)
+            return fig, config
+        except Exception as e:
+            print(f"Error creating user data structure plot: {e}")
+            traceback.print_exc()
+            return create_empty_isoform_message("Error loading user structure data"), config
+
     # Check if current filter is valid: if not, don't update plot
     if isoform_filter_query and validation_data and not validation_data.get('valid', True):
         raise PreventUpdate
@@ -4252,13 +5116,46 @@ def toggle_top_panel_plots(hide_junctions):
      dash.dependencies.Input('tissue-abundance-dropdown', 'value'),
      dash.dependencies.Input('organ-abundance-dropdown', 'value'),
      dash.dependencies.Input('individual-transcript-colors', 'data'),
-     dash.dependencies.Input('species-dropdown', 'value')]
+     dash.dependencies.Input('species-dropdown', 'value'),
+     dash.dependencies.Input('user-data-version-store', 'data'),
+     dash.dependencies.Input('filtered-junction-store', 'data')],
+    [dash.dependencies.State('custom-mode-store', 'data'),
+     dash.dependencies.State('user-dataset-store', 'data')]
 )
-def update_top_transcript_structure(selected_gene, plot_height, filtered_ids, exon_color, hide_junctions, filter_query, validation_data, color_by_abundance, colorscale, abundance_type, tissue_name, organ_name, individual_transcript_colors, species):
+def update_top_transcript_structure(selected_gene, plot_height, filtered_ids, exon_color, hide_junctions, filter_query, validation_data, color_by_abundance, colorscale, abundance_type, tissue_name, organ_name, individual_transcript_colors, species, data_version, filtered_junction_ids, custom_mode, user_dataset_data):
     """Update transcript structure plot in top panel when toggle is activated"""
     # Only update if junctions are hidden (transcript plot should be shown)
     if not hide_junctions:
         raise PreventUpdate
+
+    # Handle custom user data mode: transcripts only (junctions hidden)
+    if custom_mode == 'custom':
+        config = user_plot_config(f'{clean_gene_filename(selected_gene)}_user_transcript_structure_plot')
+        try:
+            dataset = get_user_dataset(user_dataset_data)
+            started = time.time()
+            fig = create_user_data_structure_plot(
+                dataset,
+                selected_gene,
+                plot_height=user_plot_height(user_dataset_data, selected_gene, plot_height, False, filtered_ids,
+                                             filtered_junction_ids),
+                exon_color=exon_color,
+                show_junctions=False,
+                transcript_row_ids=filtered_ids,
+                # a junction-table filter also narrows the transcripts (to those the junctions map to)
+                junction_ids=filtered_junction_ids,
+                color_by_abundance=color_by_abundance,
+                colorscale=colorscale,
+                abundance_type=abundance_type,
+                tissue_name=tissue_name,
+                individual_transcript_colors=individual_transcript_colors
+            )
+            log_user_data('structure plot (transcripts only)', selected_gene, started)
+            return fig, config
+        except Exception as e:
+            print(f"Error creating user data structure plot: {e}")
+            traceback.print_exc()
+            return create_empty_isoform_message("Error loading user data structure"), config
 
     # Check if current filter is valid: if not, don't update plot
     if filter_query and validation_data and not validation_data.get('valid', True):
@@ -4378,9 +5275,11 @@ def adjust_top_panel_height(plot_height):
      dash.dependencies.Input('filtered-junction-store', 'data'),
      dash.dependencies.Input('hide-junctions-toggle', 'value'),
      dash.dependencies.Input('species-dropdown', 'value')],
-    [dash.dependencies.State('bar-height-slider', 'value')]
+    [dash.dependencies.State('bar-height-slider', 'value'),
+     dash.dependencies.State('custom-mode-store', 'data'),
+     dash.dependencies.State('user-dataset-store', 'data')]
 )
-def update_top_panel_height(selected_gene, filtered_transcript_ids, filtered_junction_ids, hide_junctions, species, current_height):
+def update_top_panel_height(selected_gene, filtered_transcript_ids, filtered_junction_ids, hide_junctions, species, current_height, custom_mode, user_dataset_data):
     """Calculate unified height for top panel using the same system as old structure plots"""
     if not selected_gene:
         container_style = {'height': '400px', 'min-height': '400px', 'margin-bottom': '15px'}
@@ -4398,15 +5297,20 @@ def update_top_panel_height(selected_gene, filtered_transcript_ids, filtered_jun
         return container_style, panel_body_style
 
     try:
-        filtered_ids = [int(id) for id in filtered_transcript_ids] if filtered_transcript_ids else []
-        transcript_data = process_transcript_structure(db_path, selected_gene, filtered_ids, species)
-
-        if hide_junctions:
-            num_transcripts = len(transcript_data['id'].unique()) if not transcript_data.empty else 0
-            calculated_height = calculate_dynamic_structure_plot_height(num_transcripts)
+        if custom_mode == 'custom':
+            calculated_height = user_structure_height(user_dataset_data, selected_gene, not hide_junctions,
+                                                      filtered_transcript_ids, filtered_junction_ids)
+            current_height = -10 ** 9  # user data always takes the height computed for this gene
         else:
-            gene_data = process_gene_atse_data(selected_gene, db_path, filtered_junction_ids, species)
-            calculated_height = calculate_unified_plot_height(transcript_data, gene_data)
+            filtered_ids = [int(id) for id in filtered_transcript_ids] if filtered_transcript_ids else []
+            transcript_data = process_transcript_structure(db_path, selected_gene, filtered_ids, species)
+
+            if hide_junctions:
+                num_transcripts = len(transcript_data['id'].unique()) if not transcript_data.empty else 0
+                calculated_height = calculate_dynamic_structure_plot_height(num_transcripts)
+            else:
+                gene_data = process_gene_atse_data(selected_gene, db_path, filtered_junction_ids, species)
+                calculated_height = calculate_unified_plot_height(transcript_data, gene_data)
 
         if abs(calculated_height - current_height) < 100:
             calculated_height = current_height
@@ -4699,9 +5603,11 @@ def download_junction_table(n_clicks, full_data, selected_gene):
     dash.dependencies.State('gene-search-dropdown', 'value'),
     dash.dependencies.State('isoform-data-type-switch', 'value'),
     dash.dependencies.State('species-dropdown', 'value'),
+    dash.dependencies.State('custom-mode-store', 'data'),
+    dash.dependencies.State('user-dataset-store', 'data'),
     prevent_initial_call=True
 )
-def download_isoform_expression(n_clicks, full_data, selected_gene, data_type_selection, species):
+def download_isoform_expression(n_clicks, full_data, selected_gene, data_type_selection, species, custom_mode, user_dataset_data):
     """Download expression data (TPM, logTPM, or ratio) for current isoform table view"""
     if not n_clicks or not full_data or not selected_gene:
         raise PreventUpdate
@@ -4718,6 +5624,21 @@ def download_isoform_expression(n_clicks, full_data, selected_gene, data_type_se
         else:
             data_type = 'tpm'
             data_label = 'TPM'
+
+        # User data: export the expression matrix of the uploaded long-read data for the rows in the table
+        if custom_mode == 'custom':
+            dataset = get_user_dataset(user_dataset_data)
+            if dataset is None or not dataset.has_longread_counts:
+                raise PreventUpdate
+            matrix, _ = user_clustergram_matrix(
+                dataset, selected_gene, LONGREAD, data_type=data_type,
+                transcript_row_ids=[row.get('id') for row in full_data]
+            )
+            if matrix is None or matrix.empty:
+                raise PreventUpdate
+            export_df = matrix.rename_axis('transcript_id').reset_index()
+            filename = f"{selected_gene}_isoforms_{data_label}_expression.csv"
+            return dcc.send_data_frame(export_df.to_csv, filename, index=False)
 
         expression_data = load_expression_data(
             db_path=db_path,
@@ -4756,14 +5677,31 @@ def download_isoform_expression(n_clicks, full_data, selected_gene, data_type_se
     dash.dependencies.State('junction-full-data-store', 'data'),
     dash.dependencies.State('gene-search-dropdown', 'value'),
     dash.dependencies.State('species-dropdown', 'value'),
+    dash.dependencies.State('custom-mode-store', 'data'),
+    dash.dependencies.State('user-dataset-store', 'data'),
     prevent_initial_call=True
 )
-def download_junction_psi(n_clicks, full_data, selected_gene, species):
+def download_junction_psi(n_clicks, full_data, selected_gene, species, custom_mode, user_dataset_data):
     """Download PSI data for current junction table view"""
     if not n_clicks or not full_data or not selected_gene:
         raise PreventUpdate
 
     try:
+        # User data: export the junction PSI matrix of the uploaded short-read data for the rows in the table
+        if custom_mode == 'custom':
+            dataset = get_user_dataset(user_dataset_data)
+            if dataset is None or not dataset.has_shortread_counts:
+                raise PreventUpdate
+            matrix, _ = user_clustergram_matrix(
+                dataset, selected_gene, SHORTREAD,
+                junction_ids=[row.get('junction_id') for row in full_data]
+            )
+            if matrix is None or matrix.empty:
+                raise PreventUpdate
+            export_df = matrix.rename_axis('junction_id').reset_index()
+            filename = f"{selected_gene}_junctions_psi_data.csv"
+            return dcc.send_data_frame(export_df.to_csv, filename, index=False)
+
         # Get the junction IDs from the current table view only
         table_df = pd.DataFrame(full_data)
         if 'junction_id' not in table_df.columns:
@@ -4884,10 +5822,14 @@ def manage_download_status(n_clicks, n_intervals, width, height, selected_gene):
      dash.dependencies.State('abundance-color-type-radio', 'value'),
      dash.dependencies.State('tissue-abundance-dropdown', 'value'),
      dash.dependencies.State('organ-abundance-dropdown', 'value'),
-     dash.dependencies.State('species-dropdown', 'value')],
+     dash.dependencies.State('species-dropdown', 'value'),
+     dash.dependencies.State('custom-mode-store', 'data'),
+     dash.dependencies.State('atse-map', 'figure'),
+     dash.dependencies.State('top-barplot', 'figure'),
+     dash.dependencies.State('hide-junctions-toggle', 'value')],
     prevent_initial_call=True
 )
-def export_plot(n_clicks, plot_selection, isoform_fig, junction_fig, width, height, unit, title_legend_font_size, axis_labels_font_size, selected_gene, filtered_ids, exon_color, color_by_abundance, structure_colorscale, abundance_type, tissue_name, organ_name, species):
+def export_plot(n_clicks, plot_selection, isoform_fig, junction_fig, width, height, unit, title_legend_font_size, axis_labels_font_size, selected_gene, filtered_ids, exon_color, color_by_abundance, structure_colorscale, abundance_type, tissue_name, organ_name, species, custom_mode, atse_fig, transcript_fig, hide_junctions):
     """Export selected plot with custom dimensions as SVG"""
     if not n_clicks or not width or not height or not selected_gene:
         raise PreventUpdate
@@ -4901,7 +5843,15 @@ def export_plot(n_clicks, plot_selection, isoform_fig, junction_fig, width, heig
         download_data = None
         filename = ""
 
-        if plot_selection == 'structure':
+        if plot_selection == 'structure' and custom_mode == 'custom':
+            # User data: export the structure plot exactly as it is currently displayed
+            current_fig = transcript_fig if hide_junctions else atse_fig
+            if not current_fig:
+                raise PreventUpdate
+            fig = go.Figure(current_fig)
+            filename = f"{selected_gene}_structure_plot.svg"
+
+        elif plot_selection == 'structure':
             filtered_ids = [int(id) for id in filtered_ids] if filtered_ids else []
             transcript_data = process_transcript_structure(db_path, selected_gene, filtered_ids, species)
 
@@ -5004,10 +5954,13 @@ def toggle_structure_plot_colorscale(color_junctions_by_psi, color_by_abundance)
      dash.dependencies.Output('organ-dropdown-container', 'style')],
     [dash.dependencies.Input('abundance-color-type-radio', 'value'),
      dash.dependencies.Input('gene-search-dropdown', 'value'),
-     dash.dependencies.Input('species-dropdown', 'value')],
+     dash.dependencies.Input('species-dropdown', 'value'),
+     dash.dependencies.Input('user-data-version-store', 'data')],
+    [dash.dependencies.State('custom-mode-store', 'data'),
+     dash.dependencies.State('user-dataset-store', 'data')],
     prevent_initial_call=False
 )
-def update_abundance_dropdowns(color_type, selected_gene, species):
+def update_abundance_dropdowns(color_type, selected_gene, species, data_version, custom_mode, user_dataset_data):
     """Update tissue and organ dropdown options and visibility based on selected coloring type"""
     tissue_options = []
     tissue_value = None
@@ -5015,6 +5968,21 @@ def update_abundance_dropdowns(color_type, selected_gene, species):
     organ_options = []
     organ_value = None
     organ_style = {'display': 'none', 'marginTop': '10px'}
+
+    # User data: the tissue choices are the tissues / cell lines named in the uploaded counts matrix.
+    # (There is no organ grouping for user data, so 'organ' falls back to the average.)
+    if custom_mode == 'custom':
+        if color_type == 'tissue' and selected_gene:
+            try:
+                dataset = get_user_dataset(user_dataset_data)
+                tissues = dataset.tissues(dataset.structure_modality(selected_gene) or LONGREAD) if dataset else []
+                if tissues:
+                    tissue_options = [{'label': f' {tissue}', 'value': tissue} for tissue in tissues]
+                    tissue_value = tissue_options[0]['value']
+                    tissue_style = {'display': 'block', 'marginTop': '10px'}
+            except Exception as e:
+                print(f"Error listing tissues of the uploaded data: {e}")
+        return tissue_options, tissue_value, tissue_style, organ_options, organ_value, organ_style
 
     if color_type == 'tissue' and selected_gene:
         try:
@@ -5042,6 +6010,1415 @@ def update_abundance_dropdowns(color_type, selected_gene, species):
 
 
 ###################################################################
+# CUSTOM USER DATA: SHARED HELPERS
+###################################################################
+DATABASE_LEFT_PANEL_TITLE = "ENCODE4 BULK RNA-SEQ LONG-READ DATA"
+DATABASE_RIGHT_PANEL_TITLE = ("TABULA SAPIENS 2.0 PSEUDOBULKED SMART-SEQ2 SINGLE-CELL AND ALLEN BRAIN "
+                              "SINGLE NUCLEI FOR BRAIN DATA")
+SPECIES_LABELS = {'Human': 'Human (GRCh38)', 'Mouse': 'Mouse (GRCm38)'}
+
+
+def validate_user_table_filter(user_dataset_data, table, filter_query):
+    """Validate a master-table filter query against the columns of the uploaded dataset's table."""
+    try:
+        dataset = get_user_dataset(user_dataset_data)
+        if dataset is None:
+            return True, {}
+        columns, _ = dataset.isoform_columns() if table == 'isoforms' else dataset.junction_columns()
+        return validate_table_filter(columns, filter_query)
+    except UserDataError as e:
+        print(f"Could not validate filter for user data: {e}")
+        return True, {}
+
+
+def get_user_plot_dimensions(user_dataset_data, selected_gene, show_junctions=True):
+    """(structure plot height, rows in the isoform clustergram, rows in the junction clustergram) for user data."""
+    dataset = get_user_dataset(user_dataset_data)
+    if dataset is None or not selected_gene or not dataset.has_gene(selected_gene):
+        return 600, 0, 0
+    counts = dataset.feature_counts(selected_gene)
+    # Every transcript / junction keeps its label, so (as for the built-in data) the clustergrams grow
+    # with the number of rows
+    return (user_structure_plot_height(dataset, selected_gene, show_junctions),
+            counts['n_isoform_rows'], counts['n_junction_rows'])
+
+
+def get_user_clustergram_height(user_dataset_data, selected_gene, clustergram_height, modality=None, filtered_ids=None):
+    """
+    Clustergram height for user data: the slider value, raised as far as needed for every row to keep a
+    legible label. Each clustergram is sized from its own number of rows (``modality`` = LONGREAD or
+    SHORTREAD), so a gene with 1,600 transcripts and 20 junctions gets one tall plot and one short one.
+    """
+    try:
+        _, n_isoform_rows, n_junction_rows = get_user_plot_dimensions(user_dataset_data, selected_gene)
+        rows = n_junction_rows if modality == SHORTREAD else n_isoform_rows
+        if filtered_ids:  # a master-table filter leaves fewer rows to draw
+            rows = min(rows, len(filtered_ids))
+        return max(int(clustergram_height or 750), clustergram_default_height(rows))
+    except Exception:
+        return clustergram_height or 750
+
+
+def user_panel_styles(user_dataset_data, selected_gene, clustergram_height,
+                      filtered_isoform_ids=None, filtered_junction_ids=None):
+    """(left panel, right panel, isoform container, junction container) styles for user data."""
+    isoform_height = get_user_clustergram_height(user_dataset_data, selected_gene, clustergram_height,
+                                                 LONGREAD, filtered_isoform_ids)
+    junction_height = get_user_clustergram_height(user_dataset_data, selected_gene, clustergram_height,
+                                                  SHORTREAD, filtered_junction_ids)
+
+    def panel(height, flex):
+        panel_height = max(height + 108, 860)
+        return {'height': f'{panel_height}px', 'minHeight': f'{panel_height}px', 'flex': flex}
+
+    def container(height):
+        return {'height': f'{height}px', 'minHeight': f'{height}px'}
+
+    return panel(isoform_height, '1'), panel(junction_height, '1.2'), container(isoform_height), container(junction_height)
+
+
+def user_plot_height(user_dataset_data, selected_gene, slider_value, show_junctions=True,
+                     filtered_isoform_ids=None, filtered_junction_ids=None):
+    """
+    Height to draw the user structure plot at: the slider value when it is one of the positions offered
+    for this gene, otherwise the gene's own default. When the gene changes, the plot is redrawn before
+    the slider has been rescaled, and the previous gene's height must not be applied to the new one.
+    """
+    default_height = user_structure_height(user_dataset_data, selected_gene, show_junctions,
+                                           filtered_isoform_ids, filtered_junction_ids)
+    return slider_value if slider_value in structure_height_slider(default_height)['marks'] else default_height
+
+
+BUILTIN_HEIGHT_SLIDER = {
+    'min': 600, 'max': 1600, 'step': 100,
+    'marks': {600: '600', 700: '', 800: '800', 900: '', 1000: '1000', 1100: '', 1200: '1200', 1300: '',
+              1400: '1400', 1500: '', 1600: '1600'},
+}
+
+
+def user_structure_height(user_dataset_data, selected_gene, show_junctions=True,
+                          filtered_isoform_ids=None, filtered_junction_ids=None):
+    """Legible default height of the user structure plot for the rows currently shown."""
+    dataset = get_user_dataset(user_dataset_data)
+    if dataset is None or not selected_gene or not dataset.has_gene(selected_gene):
+        return 600
+    return user_structure_plot_height(dataset, selected_gene, show_junctions,
+                                      transcript_row_ids=filtered_isoform_ids, junction_ids=filtered_junction_ids)
+
+
+def log_user_data(step, selected_gene, started):
+    """One terminal line per custom-data callback, so a slow or stuck step is easy to spot."""
+    print(f"[USER DATA] {step} for {selected_gene}: {time.time() - started:.2f}s", flush=True)
+
+
+def get_user_dataset(user_dataset_data):
+    """Rebuild the active UserDataset from the 'user-dataset-store' payload (None when nothing is loaded)."""
+    if not user_dataset_data:
+        return None
+    dataset = UserDataset.from_upload(user_dataset_data)
+    return None if dataset.is_empty else dataset
+
+
+def user_plot_config(filename, heatmap=False):
+    """Graph config for plots of user data."""
+    config = {
+        'responsive': True,
+        'displayModeBar': True,
+        'scrollZoom': False,
+        'toImageButtonOptions': {'format': 'svg', 'filename': filename}
+    }
+    if heatmap:
+        config['modeBarButtonsToRemove'] = ['lasso2d', 'select2d']
+    else:
+        # Structure plots: a double-click copies the transcript / junction under the pointer, so it must
+        # not also trigger Plotly's own double-click action. That action autoscales the axes, which
+        # throws away the plot's fixed row layout and leaves a band of white space above the rows.
+        # 'Reset axes' in the mode bar still restores the full view after zooming.
+        config['doubleClick'] = False
+        config['modeBarButtonsToRemove'] = ['autoScale2d', 'lasso2d', 'select2d']
+    return config
+
+
+def clean_gene_filename(selected_gene):
+    return str(selected_gene).replace(' ', '_').replace('/', '_') if selected_gene else 'custom_data'
+
+
+@lru_cache(maxsize=512)
+def get_reference_gene_annotation(gene_name, species="Human"):
+    """
+    GENCODE reference isoforms of a gene from the Isoform Gazer database, used to annotate user data.
+
+    Returns a dict with 'available' (False when the gene is not in the reference), 'hashes' (hash IDs of
+    the reference isoforms, computed with the same hash function as the user's isoforms), 'junctions'
+    ((start, end) of every reference splice junction) and 'transcript_ids'.
+    """
+    empty = {'available': False, 'hashes': frozenset(), 'junctions': frozenset(), 'transcript_ids': frozenset()}
+    if not gene_name:
+        return empty
+
+    table = f"{get_table_prefix(species)}gencode_gtf"
+    attempts = [("gene_name = ?", gene_name), ("gene_name = ? COLLATE NOCASE", gene_name)]
+    if str(gene_name).upper().startswith('ENS'):
+        attempts.append(("gene_id LIKE ?", str(gene_name).split('.')[0] + '%'))
+
+    exon_rows = pd.DataFrame()
+    try:
+        conn = sqlite3.connect(db_path)
+        try:
+            for where_clause, parameter in attempts:
+                # exon records are the rows without transcript-level coordinates
+                query = (f"SELECT transcript_id, exon_start, exon_end FROM {table} "
+                         f"WHERE {where_clause} AND transcript_start IS NULL")
+                exon_rows = pd.read_sql_query(query, conn, params=[parameter])
+                if not exon_rows.empty:
+                    break
+        finally:
+            conn.close()
+    except Exception as e:
+        print(f"Reference annotation lookup failed for {gene_name}: {e}")
+        return empty
+
+    if exon_rows.empty:
+        return empty
+
+    hashes, junctions, transcript_ids = set(), set(), set()
+    for transcript_id, group in exon_rows.groupby('transcript_id'):
+        exons = sorted(zip(group['exon_start'].astype(int), group['exon_end'].astype(int)))
+        transcript_ids.add(str(transcript_id))
+        transcript_ids.add(str(transcript_id).split('.')[0])
+        hash_id = isoform_hash(exons)
+        if hash_id:
+            hashes.add(hash_id)
+        for (_, upstream_end), (downstream_start, _) in zip(exons, exons[1:]):
+            if downstream_start - upstream_end >= 2:
+                junctions.add((upstream_end, downstream_start))
+
+    return {
+        'available': True,
+        'hashes': frozenset(hashes),
+        'junctions': frozenset(junctions),
+        'transcript_ids': frozenset(transcript_ids)
+    }
+
+
+@lru_cache(maxsize=512)
+def get_reference_gene_summary(gene_name, species="Human"):
+    """Isoform Gazer reference summary values for a gene ({} when the gene is not part of the reference data)."""
+    if not gene_name:
+        return {}
+    columns = ['gene_potential', 'gene_perplexity', 'gene_average_tpm', 'gene_expressed_samples',
+               'orf_potential', 'orf_perplexity', 'orf_expressed_samples']
+    if species != "Mouse":  # Mouse data doesn't have the gene_protein_category column
+        columns.insert(0, 'gene_protein_category')
+    query = f"SELECT {', '.join(columns)} FROM {get_table_prefix(species)}isoforms WHERE gene_name = ? LIMIT 1"
+
+    row = None
+    try:
+        conn = sqlite3.connect(db_path)
+        try:
+            for candidate in dict.fromkeys([gene_name, str(gene_name).upper()]):
+                row = conn.execute(query, (candidate,)).fetchone()
+                if row:
+                    break
+        finally:
+            conn.close()
+    except Exception as e:
+        print(f"Reference summary lookup failed for {gene_name}: {e}")
+        return {}
+    return dict(zip(columns, row)) if row else {}
+
+
+def database_gene_options(all_gene_options, gene):
+    """Options for the Isoform Gazer gene dropdown that are guaranteed to contain `gene`."""
+    all_gene_options = all_gene_options or []
+    option = next((opt for opt in all_gene_options if opt.get('value') == gene), None)
+    if option is None:
+        option = {'label': gene, 'value': gene, 'search': str(gene).lower()}
+    return [option] + [opt for opt in all_gene_options[:10] if opt.get('value') != gene]
+
+
+def user_gene_options(dataset, search_value=None, current_value=None):
+    """Dropdown options (at most ~50, always containing the current selection) from the user's genes."""
+    genes = dataset.search_genes(search_value, limit=50, include=current_value)
+    return [{'label': gene, 'value': gene} for gene in genes]
+
+
+def panel_title(dataset_name, modality_label):
+    """Clustergram panel header for user data, e.g. 'MY PACBIO DATASET (LONG-READ)'."""
+    name = str(dataset_name)
+    if modality_label.replace('-', ' ') in name.lower().replace('-', ' '):
+        return name.upper()
+    return f"{name} ({modality_label})".upper()
+
+
+def describe_user_dataset(dataset):
+    """Short text shown at the top of the custom-mode Query tab."""
+    lines = [SPECIES_LABELS.get(dataset.species, dataset.species)]
+    if dataset.has_longread:
+        lines.append(f"Long-read: {dataset.longread_name} (GTF{' , counts' if dataset.has_longread_counts else ''})")
+    if dataset.has_shortread:
+        lines.append(f"Short-read: {dataset.shortread_name} (GTF{' , counts' if dataset.has_shortread_counts else ''})")
+    return '\n'.join(lines)
+
+
+###################################################################
+# MODE SWITCHING (Isoform Gazer Data vs Custom User Data)
+###################################################################
+@app.callback(
+    [dash.dependencies.Output('custom-mode-store', 'data'),
+     dash.dependencies.Output('mode-button-database', 'className'),
+     dash.dependencies.Output('mode-button-custom', 'className'),
+     dash.dependencies.Output('database-mode-query-content', 'style'),
+     dash.dependencies.Output('custom-mode-query-content', 'style'),
+     dash.dependencies.Output('gene-search-dropdown', 'value', allow_duplicate=True),
+     dash.dependencies.Output('gene-search-dropdown', 'options', allow_duplicate=True),
+     dash.dependencies.Output('user-data-version-store', 'data')],
+    [dash.dependencies.Input('mode-button-database', 'n_clicks')],
+    [dash.dependencies.State('custom-mode-store', 'data'),
+     dash.dependencies.State('previous-gene-selection-store', 'data'),
+     dash.dependencies.State('all-gene-options-store', 'data'),
+     dash.dependencies.State('user-data-version-store', 'data')],
+    prevent_initial_call=True
+)
+def switch_to_database_mode(db_clicks, current_mode, previous_gene, all_gene_options, version):
+    """Return to the built-in Isoform Gazer data (the uploaded dataset stays available for later)"""
+    if not db_clicks or current_mode != 'custom':
+        raise PreventUpdate
+
+    gene = previous_gene or DEFAULT_GENE
+    return (
+        'database',
+        'mode-button mode-button-active',
+        'mode-button',
+        {'display': 'block'},
+        {'display': 'none'},
+        gene,
+        database_gene_options(all_gene_options, gene),
+        (version or 0) + 1
+    )
+
+
+###################################################################
+# UPLOAD MODAL
+###################################################################
+# One entry per upload widget in the modal: which part of the dataset it fills, whether it takes a
+# structure file or a counts matrix, and the ids of its component, status line, container and Clear button.
+def _upload_slot(key, kind, modality):
+    return {
+        'key': key,                                  # prefix of the keys written to pending-upload-store
+        'kind': kind,                                # 'structure' or 'counts'
+        'modality': modality,
+        'upload_id': f'user-{key.replace("_", "-")}-upload',
+        'status_id': f'user-{key.replace("_", "-")}-status',
+        'container_id': f'user-{key.replace("_", "-")}-upload-container',
+        'clear_id': f'user-{key.replace("_", "-")}-clear-btn',
+    }
+
+
+UPLOAD_SLOTS = [
+    _upload_slot('longread_structure', 'structure', LONGREAD),
+    _upload_slot('longread_counts', 'counts', LONGREAD),
+    _upload_slot('shortread_structure', 'structure', SHORTREAD),
+    _upload_slot('shortread_counts', 'counts', SHORTREAD),
+]
+UPLOAD_SLOT_BY_CLEAR_ID = {slot['clear_id']: slot for slot in UPLOAD_SLOTS}
+
+UPLOAD_BOX_STYLE = {'width': '100%', 'minHeight': '100px', 'lineHeight': '100px',
+                    'borderWidth': '2px', 'borderStyle': 'dashed',
+                    'borderRadius': '5px', 'textAlign': 'center'}
+
+
+def upload_component(slot, session_id, nonce=''):
+    """
+    The drag-and-drop upload box of one slot, inside a wrapper whose React ``key`` carries the nonce.
+
+    ``nonce`` is appended to the upload folder's name and to that key. Rebuilding the box with a new
+    nonce (what the Clear Data button does) therefore gives it an empty upload folder *and* makes
+    React mount a brand-new widget: without the changed key, React would keep the existing widget
+    and only update its props, leaving the uploaded file's name drawn inside the box - dash-uploader
+    renders that from its own internal state, which the server cannot reset.
+    """
+    is_structure = slot['kind'] == 'structure'
+    return html.Div(
+        key=f"{slot['key']}{nonce}",
+        children=[
+            du.Upload(
+                id=slot['upload_id'],
+                text=('Drag and drop or click to select a .gtf or .gtf.gz file' if is_structure else
+                      'Drag and drop or click to select a tab- or comma-delimited counts matrix'),
+                text_completed='Uploaded: ',
+                max_file_size=MAX_UPLOAD_SIZE_MB,
+                filetypes=['gtf', 'gff', 'gz'] if is_structure else ['csv', 'txt', 'tsv', 'gz'],
+                upload_id=f"{session_id}_{slot['key']}{nonce}",
+                default_style=UPLOAD_BOX_STYLE,
+            )
+        ]
+    )
+
+
+def clear_data_button(slot):
+    """'Clear Data' button under an upload box, aligned to its bottom right."""
+    return html.Div(
+        style={'display': 'flex', 'justifyContent': 'flex-end', 'marginTop': '4px'},
+        children=[
+            html.Button('Clear Data', id=slot['clear_id'], n_clicks=0,
+                        className='upload-clear-btn', title='Remove the file uploaded here')
+        ]
+    )
+
+
+def build_upload_file_group(slot, session_id, label):
+    """Label, upload box, status line and Clear Data button of one slot."""
+    return html.Div(className='upload-file-group', children=[
+        html.Label(label, className='upload-label'),
+        html.Div(id=slot['container_id'], children=[upload_component(slot, session_id)]),
+        html.Div(id=slot['status_id'], className='upload-status'),
+        clear_data_button(slot),
+    ])
+
+
+def build_upload_section(session_id, modality, title, name_placeholder):
+    """Upload widgets (dataset name, GTF, counts matrix) of one modality for one upload session."""
+    prefix = 'longread' if modality == LONGREAD else 'shortread'
+    slots = {slot['kind']: slot for slot in UPLOAD_SLOTS if slot['modality'] == modality}
+    return html.Div(className='upload-section', children=[
+        html.H3(title, className='upload-data-section-title'),
+
+        html.Div(className='upload-file-group', children=[
+            html.Label('Dataset Name (Optional)', className='upload-label'),
+            dcc.Input(
+                id=f'user-{prefix}-dataset-name',
+                type='text',
+                placeholder=name_placeholder,
+                className='upload-input',
+                value=''
+            ),
+        ]),
+
+        build_upload_file_group(slots['structure'], session_id,
+                                'GTF (.gtf or .gtf.gz) - required to view this modality'),
+        build_upload_file_group(slots['counts'], session_id,
+                                'Counts Matrix (.tsv, .csv, .txt, optionally .gz) - optional'
+                                if modality == LONGREAD else
+                                'Junction Counts Matrix (.tsv, .csv, .txt, optionally .gz; junction_id first, '
+                                'or transcript-level as a fallback) - optional'),
+    ])
+
+
+def upload_storage_note():
+    """Where uploads are stored and how much room is left there (shown at the top of the upload form)."""
+    free = free_upload_space_bytes()
+    free_text = format_file_size(free) if free is not None else 'unknown'
+    low_space = free is not None and free < 10 * 1024 ** 3
+    note = (f"Uploads are stored in {UPLOAD_FOLDER} ({free_text} free). Each upload needs its own size in free "
+            "space, plus roughly 4 bytes per value of a counts matrix for its index. Gzipped files (.gtf.gz, "
+            ".tsv.gz) upload much faster and take far less room.")
+    return html.Div(note,
+                    style={'fontSize': '12px', 'marginBottom': '12px', 'padding': '8px 10px', 'borderRadius': '4px',
+                           'backgroundColor': '#fff3cd' if low_space else '#f4f1fb',
+                           'color': '#664d03' if low_space else '#3d3559'})
+
+
+def build_upload_sections(session_id):
+    return [
+        upload_storage_note(),
+        build_upload_section(session_id, LONGREAD, 'Long-Read Data', 'e.g., My PacBio Dataset'),
+        build_upload_section(session_id, SHORTREAD, 'Short-Read Data', 'e.g., My Smart-seq2 Dataset'),
+    ]
+
+
+def upload_modal_view(view):
+    """Styles of (modal, upload form, processing section, data summary, gene selection, submit button)."""
+    show, hide = {'display': 'block'}, {'display': 'none'}
+    if view == 'form':
+        return show, show, hide, hide, hide, {'display': 'inline-block'}
+    if view == 'processing':
+        return show, hide, show, hide, hide, hide
+    if view == 'select':
+        return show, hide, hide, show, show, hide
+    return hide, no_update, no_update, no_update, no_update, no_update  # closed: keep the inner state
+
+
+def upload_error_message(message):
+    return html.Div(message, style={'color': '#b00020', 'backgroundColor': '#fdecea', 'border': '1px solid #f5c6cb',
+                                    'borderRadius': '4px', 'padding': '10px', 'marginBottom': '12px',
+                                    'fontSize': '13px'})
+
+
+@app.callback(
+    [dash.dependencies.Output('upload-modal-container', 'style'),
+     dash.dependencies.Output('upload-form-container', 'style'),
+     dash.dependencies.Output('preprocessing-status-container', 'style'),
+     dash.dependencies.Output('data-summary-container', 'style'),
+     dash.dependencies.Output('gene-selection-container', 'style'),
+     dash.dependencies.Output('submit-button-container', 'style'),
+     dash.dependencies.Output('upload-form-dynamic', 'children'),
+     dash.dependencies.Output('upload-session-store', 'data'),
+     dash.dependencies.Output('pending-upload-store', 'data', allow_duplicate=True),
+     dash.dependencies.Output('upload-slot-errors', 'data', allow_duplicate=True),
+     dash.dependencies.Output('submit-upload-modal', 'disabled', allow_duplicate=True),
+     dash.dependencies.Output('upload-error-message', 'children', allow_duplicate=True)],
+    [dash.dependencies.Input('mode-button-custom', 'n_clicks'),
+     dash.dependencies.Input('reopen-upload-modal-btn', 'n_clicks'),
+     dash.dependencies.Input('upload-different-data-btn', 'n_clicks'),
+     dash.dependencies.Input('cancel-upload-modal', 'n_clicks'),
+     dash.dependencies.Input('close-upload-modal-x', 'n_clicks'),
+     dash.dependencies.Input('upload-modal-backdrop', 'n_clicks'),
+     dash.dependencies.Input('user-data-preprocessing-status', 'data')],
+    [dash.dependencies.State('upload-session-store', 'data'),
+     dash.dependencies.State('processed-upload-store', 'data'),
+     dash.dependencies.State('user-dataset-store', 'data')],
+    prevent_initial_call=True
+)
+def control_upload_modal(custom_clicks, reopen_clicks, different_clicks, cancel_clicks, x_clicks,
+                         backdrop_clicks, preprocessing_status, session_id, processed_upload, active_dataset):
+    """
+    Open / close the upload modal and decide which of its views is visible:
+    the upload form, or (once an upload has been preprocessed) the data summary + gene selection.
+    The 'processing' view is switched on by show_loading_on_submit() the moment Submit is clicked.
+    """
+    ctx = callback_context
+    if not ctx.triggered:
+        raise PreventUpdate
+    trigger_id = ctx.triggered[0]['prop_id'].split('.')[0]
+    keep = (no_update, no_update, no_update, no_update, no_update, no_update)
+    status = (preprocessing_status or {}).get('status')
+
+    # Close modal when Cancel, X, or backdrop is clicked
+    if trigger_id in ('cancel-upload-modal', 'close-upload-modal-x', 'upload-modal-backdrop'):
+        return upload_modal_view('closed') + keep
+
+    # Preprocessing finished
+    if trigger_id == 'user-data-preprocessing-status':
+        if status == 'complete':
+            return upload_modal_view('select') + keep
+        if status == 'error':
+            return upload_modal_view('form') + keep
+        raise PreventUpdate
+
+    if trigger_id == 'mode-button-custom':
+        if not custom_clicks:
+            raise PreventUpdate
+        # An upload was already preprocessed: go straight to the gene selection
+        if processed_upload and status == 'complete':
+            return upload_modal_view('select') + keep
+        # Upload form already rendered for this browser session (e.g. files uploaded but not submitted yet)
+        if session_id:
+            return upload_modal_view('form') + keep
+
+    if trigger_id in ('mode-button-custom', 'reopen-upload-modal-btn', 'upload-different-data-btn'):
+        # Fresh upload form in its own upload folder. The files of the previous form are deleted right
+        # away (they would otherwise sit on disk for a day), except the dataset that is being viewed.
+        try:
+            keep = [value for key, value in (active_dataset or {}).items() if key.endswith('_path')]
+            remove_session_uploads(UPLOAD_FOLDER, session_id, keep_paths=keep)
+        except Exception as e:
+            print(f"Could not remove the previous upload session: {e}")
+        new_session_id = uuid.uuid4().hex
+        return upload_modal_view('form') + (build_upload_sections(new_session_id), new_session_id, {}, {}, True, [])
+
+    raise PreventUpdate
+
+
+###################################################################
+# USER DATA UPLOAD CALLBACKS
+###################################################################
+def resolve_upload_path(upload_id, filename):
+    """Absolute path of a file uploaded through dash-uploader, or None if it is not inside the upload folder."""
+    if not upload_id or not filename:
+        return None
+    root = os.path.realpath(UPLOAD_FOLDER)
+    path = os.path.realpath(os.path.join(root, os.path.basename(str(upload_id)), os.path.basename(str(filename))))
+    if not path.startswith(root + os.sep) or not os.path.isfile(path):
+        return None
+    return path
+
+
+def format_file_size(n_bytes):
+    for unit in ('bytes', 'KB', 'MB'):
+        if n_bytes < 1024:
+            return f"{n_bytes:.0f} {unit}" if unit == 'bytes' else f"{n_bytes:.1f} {unit}"
+        n_bytes /= 1024
+    return f"{n_bytes:.2f} GB"
+
+
+def upload_form_state(pending, slot_errors):
+    """
+    Whether Submit can be pressed, and the problems to show above the form.
+
+    Used by both the upload and the Clear Data callbacks so that the two always agree.
+    """
+    problems = []
+    for prefix, label in (('longread', 'long-read'), ('shortread', 'short-read')):
+        if pending.get(f'{prefix}_counts_path') and not pending.get(f'{prefix}_structure_path'):
+            problems.append(f"A {label} counts matrix needs the {label} GTF as well - please upload it.")
+
+    has_structure = bool(pending.get('longread_structure_path') or pending.get('shortread_structure_path'))
+    has_invalid_file = any((slot_errors or {}).values())
+    submit_disabled = (not has_structure) or has_invalid_file or bool(problems)
+    return submit_disabled, [upload_error_message(problem) for problem in problems]
+
+
+def upload_status_message(text, is_error):
+    return html.P(f"{'✗' if is_error else '✓'} {text}",
+                  className='error-message' if is_error else 'success-message',
+                  style={'color': '#b00020' if is_error else 'green', 'marginBottom': '5px'})
+
+
+@app.callback(
+    [dash.dependencies.Output('pending-upload-store', 'data'),
+     dash.dependencies.Output('upload-slot-errors', 'data')] +
+    [dash.dependencies.Output(slot['status_id'], 'children') for slot in UPLOAD_SLOTS] +
+    [dash.dependencies.Output('submit-upload-modal', 'disabled'),
+     dash.dependencies.Output('upload-error-message', 'children')],
+    [dash.dependencies.Input(slot['upload_id'], 'isCompleted') for slot in UPLOAD_SLOTS],
+    [dash.dependencies.State(slot['upload_id'], 'fileNames') for slot in UPLOAD_SLOTS] +
+    [dash.dependencies.State(slot['upload_id'], 'upload_id') for slot in UPLOAD_SLOTS],
+    prevent_initial_call=True
+)
+def collect_uploads(*args):
+    """
+    Runs whenever one of the four uploads completes: validates each uploaded file's format right away,
+    records the valid ones in 'pending-upload-store' and enables Submit once the combination makes sense
+    (at least one GTF, and no counts matrix without the GTF of its modality).
+    """
+    n_slots = len(UPLOAD_SLOTS)
+    completed = args[:n_slots]
+    file_names = args[n_slots:2 * n_slots]
+    upload_ids = args[2 * n_slots:3 * n_slots]
+
+    pending = {}
+    slot_errors = {}
+    statuses = []
+
+    for slot, is_completed, names, upload_id in zip(UPLOAD_SLOTS, completed, file_names, upload_ids):
+        if not (is_completed and names):
+            statuses.append('')
+            continue
+
+        filename = os.path.basename(str(names[-1]))  # the most recent file dropped on this widget
+        path = resolve_upload_path(upload_id, filename)
+        if path is None:
+            # The browser finished sending the file but it is not in the upload folder: on the server
+            # side that almost always means the disk filled up while the file was being written.
+            free = free_upload_space_bytes()
+            free_text = format_file_size(free) if free is not None else 'unknown'
+            slot_errors[slot['key']] = True
+            statuses.append(upload_status_message(
+                f"{filename}: the upload did not arrive complete in {UPLOAD_FOLDER} ({free_text} free there now). "
+                "The disk most likely ran out of space - free some up, gzip the file, or restart Isoform Gazer "
+                "with ISOFORMGAZER_UPLOAD_DIR set to a folder on a larger disk.", True))
+            continue
+
+        is_valid, message = validate_uploaded_file(path, slot['kind'], slot['modality'])
+        if is_valid:
+            pending[f"{slot['key']}_path"] = path
+            pending[f"{slot['key']}_filename"] = filename
+            statuses.append(upload_status_message(f"{filename} ({format_file_size(os.path.getsize(path))})", False))
+        else:
+            slot_errors[slot['key']] = True
+            statuses.append(upload_status_message(f"{filename}: {message}", True))
+
+    submit_disabled, error_children = upload_form_state(pending, slot_errors)
+    return [pending, slot_errors] + statuses + [submit_disabled, error_children]
+
+
+@app.callback(
+    [dash.dependencies.Output('pending-upload-store', 'data', allow_duplicate=True),
+     dash.dependencies.Output('upload-slot-errors', 'data', allow_duplicate=True)] +
+    [dash.dependencies.Output(slot['container_id'], 'children') for slot in UPLOAD_SLOTS] +
+    [dash.dependencies.Output(slot['status_id'], 'children', allow_duplicate=True) for slot in UPLOAD_SLOTS] +
+    [dash.dependencies.Output('submit-upload-modal', 'disabled', allow_duplicate=True),
+     dash.dependencies.Output('upload-error-message', 'children', allow_duplicate=True)],
+    [dash.dependencies.Input(slot['clear_id'], 'n_clicks') for slot in UPLOAD_SLOTS],
+    [dash.dependencies.State('pending-upload-store', 'data'),
+     dash.dependencies.State('upload-slot-errors', 'data'),
+     dash.dependencies.State('upload-session-store', 'data')] +
+    [dash.dependencies.State(slot['upload_id'], 'upload_id') for slot in UPLOAD_SLOTS],
+    prevent_initial_call=True
+)
+def clear_uploaded_file(*args):
+    """
+    'Clear Data' under an upload box: delete the file that was uploaded there and put an empty upload
+    box in its place, leaving the other three slots untouched.
+    """
+    n_slots = len(UPLOAD_SLOTS)
+    clicks = args[:n_slots]
+    pending, slot_errors, session_id = args[n_slots:n_slots + 3]
+    upload_ids = args[n_slots + 3:2 * n_slots + 3]
+
+    triggered_id = callback_context.triggered_id if callback_context.triggered else None
+    cleared_slot = UPLOAD_SLOT_BY_CLEAR_ID.get(triggered_id)
+    if cleared_slot is None or not clicks[UPLOAD_SLOTS.index(cleared_slot)]:
+        raise PreventUpdate
+
+    upload_id = upload_ids[UPLOAD_SLOTS.index(cleared_slot)]
+    pending = dict(pending or {})
+    slot_errors = dict(slot_errors or {})
+
+    # Delete the uploaded file (and the folder it was uploaded into)
+    try:
+        folder = os.path.realpath(os.path.join(UPLOAD_FOLDER, os.path.basename(str(upload_id or ''))))
+        if upload_id and folder.startswith(os.path.realpath(UPLOAD_FOLDER) + os.sep) and os.path.isdir(folder):
+            shutil.rmtree(folder, ignore_errors=True)
+            print(f"[USER DATA] cleared upload folder {folder}", flush=True)
+    except OSError as e:
+        print(f"Could not remove the cleared upload: {e}")
+
+    pending.pop(f"{cleared_slot['key']}_path", None)
+    pending.pop(f"{cleared_slot['key']}_filename", None)
+    slot_errors.pop(cleared_slot['key'], None)
+
+    # A fresh upload box: new (empty) upload folder, and a new wrapper key so React mounts a new
+    # widget rather than reusing the old one (which would keep showing the file name inside the box)
+    containers = [
+        [upload_component(slot, session_id or uuid.uuid4().hex, nonce=f'_{uuid.uuid4().hex[:8]}')]
+        if slot is cleared_slot else no_update
+        for slot in UPLOAD_SLOTS
+    ]
+    statuses = ['' if slot is cleared_slot else no_update for slot in UPLOAD_SLOTS]
+
+    submit_disabled, error_children = upload_form_state(pending, slot_errors)
+    return [pending, slot_errors] + containers + statuses + [submit_disabled, error_children]
+
+
+# Immediately show loading section when Submit is clicked
+@app.callback(
+    [dash.dependencies.Output('upload-form-container', 'style', allow_duplicate=True),
+     dash.dependencies.Output('submit-button-container', 'style', allow_duplicate=True),
+     dash.dependencies.Output('preprocessing-status-container', 'style', allow_duplicate=True)],
+    [dash.dependencies.Input('submit-upload-modal', 'n_clicks')],
+    prevent_initial_call=True
+)
+def show_loading_on_submit(n_clicks):
+    """Immediately show loading section and hide upload form when Submit is clicked"""
+    # NOTE: this callback shares its only Input with preprocess_user_data(). Dash tells allow_duplicate
+    # outputs apart by the callback's Inputs, so the two must never write to the same output.
+    if not n_clicks:
+        raise PreventUpdate
+    return {'display': 'none'}, {'display': 'none'}, {'display': 'block'}
+
+
+def build_data_summary(summary):
+    """Data Summary shown in the modal once preprocessing is done."""
+    def stat(label, value):
+        return html.Div([html.Span(f'{label}: ', style={'fontWeight': 'bold'}), html.Span(value)],
+                        style={'marginBottom': '6px'})
+
+    children = [stat('Genes detected', f"{summary['n_genes']:,}")]
+    for entry in summary['modalities']:
+        kind = 'Long-read' if entry['modality'] == LONGREAD else 'Short-read'
+        block = [
+            html.Div(f"{kind}: {entry['name']}", style={'fontWeight': 'bold', 'color': '#301279', 'margin': '10px 0 6px 0'}),
+            stat('Genes', f"{entry['n_genes']:,}"),
+            stat('Transcripts', f"{entry['n_transcripts']:,}"),
+            stat('Median transcripts per gene', f"{entry['median_transcripts_per_gene']:.1f}"),
+        ]
+        if entry.get('has_counts'):
+            samples = f"{entry['n_samples']:,}"
+            if not entry.get('has_sample_groups', True):
+                samples += ' (no sample groups in the column names)'
+            block.append(stat('Samples in counts matrix', samples))
+            if entry.get('junction_level'):
+                block.append(stat('Junctions in counts matrix', f"{entry['n_features']:,}"))
+            else:
+                block.append(stat('Transcripts with expression values',
+                                  f"{entry['n_matched_transcripts']:,} of {entry['n_transcripts']:,}"))
+            if entry.get('normalized_from_counts'):
+                block.append(html.Div('Raw count columns were normalized to counts per million.',
+                                      style={'fontStyle': 'italic', 'marginBottom': '6px'}))
+            if entry.get('n_superseded_columns'):
+                dropped, kept = entry['superseded_example']
+                block.append(html.Div(
+                    f"{entry['n_superseded_columns']} raw count column(s) were skipped because the same samples "
+                    f"also have normalized values (e.g. '{dropped}' -> '{kept}').",
+                    style={'fontStyle': 'italic', 'marginBottom': '6px'}))
+            if entry.get('n_coerced_values'):
+                examples = '; '.join(f"{column} at data row {row:,}: '{value}'"
+                                     for column, row, value in entry.get('coercion_examples', []))
+                block.append(html.Div(
+                    f"{entry['n_coerced_values']:,} value(s) could not be read as numbers and were treated as 0"
+                    + (f" (e.g. {examples})" if examples else '') + '.',
+                    style={'color': '#8a6d3b', 'marginBottom': '6px'}))
+            if entry.get('n_ignored_columns'):
+                block.append(html.Div(
+                    f"{entry['n_ignored_columns']} annotation column(s) detected: "
+                    + ', '.join(entry['ignored_columns'])
+                    + ('...' if entry['n_ignored_columns'] > len(entry['ignored_columns']) else ''),
+                    style={'fontStyle': 'italic', 'marginBottom': '6px'}))
+        else:
+            block.append(html.Div('No counts matrix uploaded (structure only).',
+                                  style={'fontStyle': 'italic', 'marginBottom': '6px'}))
+        children.extend(block)
+
+    for warning in summary.get('warnings', []):
+        children.append(html.Div(f"Note: {warning}", style={'color': '#8a6d3b', 'marginTop': '8px'}))
+
+    return html.Div(children, style={'textAlign': 'left', 'padding': '10px 20px'})
+
+
+# Submit button callback - starts parsing / indexing the uploaded files in a background thread
+@app.callback(
+    [dash.dependencies.Output('user-data-preprocessing-status', 'data'),
+     dash.dependencies.Output('preprocessing-interval', 'disabled'),
+     dash.dependencies.Output('preprocessing-progress-text', 'children'),
+     dash.dependencies.Output('preprocessing-progress-bar', 'value')],
+    [dash.dependencies.Input('submit-upload-modal', 'n_clicks')],
+    [dash.dependencies.State('pending-upload-store', 'data'),
+     dash.dependencies.State('user-data-species-dropdown', 'value'),
+     dash.dependencies.State('user-longread-dataset-name', 'value'),
+     dash.dependencies.State('user-shortread-dataset-name', 'value')],
+    prevent_initial_call=True
+)
+def preprocess_user_data(n_clicks, pending_upload, species, longread_name, shortread_name):
+    """
+    Start preprocessing: each uploaded file is parsed and indexed once (GTF -> compact exon index, counts
+    matrix -> normalized on-disk matrix) so that every later gene selection only touches the rows of that gene.
+    The work runs in a background thread and is followed by poll_preprocessing(), so even multi-GB uploads
+    with hundreds of samples never depend on one long-running request.
+    """
+    if not n_clicks:
+        raise PreventUpdate
+
+    upload = dict(pending_upload or {})
+    upload['longread_name'] = (longread_name or '').strip()
+    upload['shortread_name'] = (shortread_name or '').strip()
+    upload['species'] = species or 'Human'
+
+    job_id = start_preprocessing_job(upload)
+    print(f"[USER DATA] preprocessing started (job {job_id[:8]})", flush=True)
+    return {'status': 'processing', 'job_id': job_id}, False, 'Starting...', 0
+
+
+@app.callback(
+    [dash.dependencies.Output('user-data-preprocessing-status', 'data', allow_duplicate=True),
+     dash.dependencies.Output('preprocessing-interval', 'disabled', allow_duplicate=True),
+     dash.dependencies.Output('preprocessing-progress-text', 'children', allow_duplicate=True),
+     dash.dependencies.Output('preprocessing-progress-bar', 'value', allow_duplicate=True),
+     dash.dependencies.Output('processed-upload-store', 'data'),
+     dash.dependencies.Output('data-summary-stats', 'children'),
+     dash.dependencies.Output('user-data-gene-dropdown', 'options', allow_duplicate=True),
+     dash.dependencies.Output('user-data-gene-dropdown', 'value'),
+     dash.dependencies.Output('upload-error-message', 'children', allow_duplicate=True)],
+    [dash.dependencies.Input('preprocessing-interval', 'n_intervals')],
+    [dash.dependencies.State('user-data-preprocessing-status', 'data')],
+    prevent_initial_call=True
+)
+def poll_preprocessing(n_intervals, preprocessing_status):
+    """Follow the background preprocessing job: update the progress display, then hand over the result."""
+    if (preprocessing_status or {}).get('status') != 'processing':
+        # nothing is running (any more): stop polling
+        return (no_update, True) + (no_update,) * 7
+
+    token = uuid.uuid4().hex  # makes every result a new store value so the modal always reacts
+    job = get_preprocessing_job(preprocessing_status.get('job_id'))
+
+    def failed(message):
+        print(f"[USER DATA] preprocessing failed: {message}", flush=True)
+        return ({'status': 'error', 'token': token}, True, no_update, no_update,
+                no_update, no_update, no_update, no_update, upload_error_message(message))
+
+    if job is None:
+        return failed("The processing job was lost (the server was probably restarted). Please click Submit again.")
+
+    if job['state'] == 'running':
+        elapsed = int(time.time() - job['started'])
+        fraction = job.get('fraction')
+        percent = int(round(100 * fraction)) if fraction is not None else 100
+        text = f"{job['message']} ({percent}% of this step, {elapsed // 60}:{elapsed % 60:02d} elapsed)"
+        return (no_update, no_update, text, percent) + (no_update,) * 5
+
+    if job['state'] == 'error':
+        return failed(job['error'] or 'Unknown error')
+
+    try:
+        upload = job['upload']
+        dataset = UserDataset.from_upload(upload)
+        gene_options = user_gene_options(dataset)
+        summary_children = build_data_summary(job['summary'])
+        try:
+            cleanup_old_uploads(UPLOAD_FOLDER, max_age_hours=24)
+        except Exception as e:
+            print(f"Could not clean up old uploads: {e}")
+        print(f"[USER DATA] preprocessing finished in {time.time() - job['started']:.1f}s", flush=True)
+        return ({'status': 'complete', 'token': token}, True, 'Done', 100,
+                upload, summary_children, gene_options, None, [])
+    except Exception as e:
+        traceback.print_exc()
+        return failed(f"Unexpected error while preparing the gene list ({type(e).__name__}: {e})")
+
+
+# Server-side gene search for the modal's gene dropdown (the full gene list is never sent to the browser)
+@app.callback(
+    dash.dependencies.Output('user-data-gene-dropdown', 'options'),
+    [dash.dependencies.Input('user-data-gene-dropdown', 'search_value')],
+    [dash.dependencies.State('user-data-gene-dropdown', 'value'),
+     dash.dependencies.State('processed-upload-store', 'data')],
+    prevent_initial_call=True
+)
+def search_uploaded_genes(search_value, current_value, processed_upload):
+    """Update the modal gene dropdown options while the user types"""
+    if not search_value or not processed_upload:
+        raise PreventUpdate
+    try:
+        return user_gene_options(UserDataset.from_upload(processed_upload), search_value, current_value)
+    except UserDataError:
+        raise PreventUpdate
+
+
+# Enable visualize gene button when gene is selected
+@app.callback(
+    dash.dependencies.Output('visualize-gene-button', 'disabled'),
+    [dash.dependencies.Input('user-data-gene-dropdown', 'value')],
+    prevent_initial_call=True
+)
+def enable_visualize_button(selected_gene):
+    """Enable the Visualize Gene button when a gene is selected"""
+    return not bool(selected_gene)
+
+
+# Visualize Gene: close the modal, activate the uploaded dataset and switch to the Query tab
+@app.callback(
+    [dash.dependencies.Output('upload-modal-container', 'style', allow_duplicate=True),
+     dash.dependencies.Output('user-dataset-store', 'data'),
+     dash.dependencies.Output('custom-mode-store', 'data', allow_duplicate=True),
+     dash.dependencies.Output('gene-search-dropdown', 'value', allow_duplicate=True),
+     dash.dependencies.Output('gene-search-dropdown', 'options', allow_duplicate=True),
+     dash.dependencies.Output('custom-mode-gene-dropdown', 'value'),
+     dash.dependencies.Output('custom-mode-gene-dropdown', 'options', allow_duplicate=True),
+     dash.dependencies.Output('database-mode-query-content', 'style', allow_duplicate=True),
+     dash.dependencies.Output('custom-mode-query-content', 'style', allow_duplicate=True),
+     dash.dependencies.Output('mode-button-database', 'className', allow_duplicate=True),
+     dash.dependencies.Output('mode-button-custom', 'className', allow_duplicate=True),
+     dash.dependencies.Output('tabs', 'value', allow_duplicate=True),
+     dash.dependencies.Output('user-data-version-store', 'data', allow_duplicate=True),
+     dash.dependencies.Output('previous-gene-selection-store', 'data'),
+     dash.dependencies.Output('custom-mode-species-display', 'children'),
+     dash.dependencies.Output('loading-top-structure-plot', 'display', allow_duplicate=True),
+     dash.dependencies.Output('loading-top-transcript-plot', 'display', allow_duplicate=True),
+     dash.dependencies.Output('loading-isoform-heatmap', 'display', allow_duplicate=True),
+     dash.dependencies.Output('loading-junction-heatmap', 'display', allow_duplicate=True)],
+    [dash.dependencies.Input('visualize-gene-button', 'n_clicks')],
+    [dash.dependencies.State('user-data-gene-dropdown', 'value'),
+     dash.dependencies.State('user-data-preprocessing-status', 'data'),
+     dash.dependencies.State('processed-upload-store', 'data'),
+     dash.dependencies.State('custom-mode-store', 'data'),
+     dash.dependencies.State('gene-search-dropdown', 'value'),
+     dash.dependencies.State('user-data-version-store', 'data'),
+     dash.dependencies.State('hide-junctions-toggle', 'value')],
+    prevent_initial_call=True
+)
+def handle_visualize_gene_click(n_clicks, selected_gene, preprocessing_status, processed_upload,
+                                current_mode, current_gene, version, hide_junctions):
+    """When user clicks Visualize Gene button, close modal and show their data on the Query tab"""
+    if not n_clicks or not selected_gene or not processed_upload:
+        raise PreventUpdate
+
+    # Check if preprocessing is complete
+    if (preprocessing_status or {}).get('status') != 'complete':
+        raise PreventUpdate
+
+    print(f"[USER DATA] Visualize Gene clicked: {selected_gene}", flush=True)
+    dataset = UserDataset.from_upload(processed_upload)
+    gene_option = [{'label': selected_gene, 'value': selected_gene, 'search': str(selected_gene).lower()}]
+    try:
+        custom_gene_options = user_gene_options(dataset, None, selected_gene)
+    except UserDataError:
+        custom_gene_options = [{'label': selected_gene, 'value': selected_gene}]
+
+    # Remember which Isoform Gazer gene was open so it can be restored when leaving custom mode
+    previous_gene = (current_gene or DEFAULT_GENE) if current_mode != 'custom' else no_update
+
+    return (
+        {'display': 'none'},  # Close modal
+        processed_upload,  # Activate the uploaded dataset
+        'custom',  # Switch to custom mode
+        selected_gene,  # Main gene selection (drives every plot / table callback)
+        gene_option,  # ...which must be among the dropdown's options
+        selected_gene,  # Custom-mode gene dropdown
+        custom_gene_options,
+        {'display': 'none'},  # Hide database query content
+        {'display': 'block'},  # Show custom query content
+        'mode-button',  # Database button inactive
+        'mode-button mode-button-active',  # Custom button active
+        'tab-2',  # Switch to Query tab
+        (version or 0) + 1,  # Tell the views that the displayed data changed
+        previous_gene,
+        describe_user_dataset(dataset),
+        # Cover every plot with its loading animation right away. The plot callbacks only start once the
+        # tables and filters of the new gene are ready, and until then the plots would otherwise keep
+        # showing the Isoform Gazer data. Each animation is released when its plot's new figure arrives
+        # (see the clientside callbacks below).
+        'show',
+        # the transcripts-only plot is only redrawn (and so only released) while junctions are hidden
+        'show' if hide_junctions else no_update,
+        'show',
+        'show'
+    )
+
+
+# Release a loading animation forced on by handle_visualize_gene_click() as soon as its plot is redrawn
+# (clientside, so the figures are not sent back to the server)
+for _loading_id, _graph_id in (('loading-top-structure-plot', 'atse-map'),
+                               ('loading-top-transcript-plot', 'top-barplot'),
+                               ('loading-isoform-heatmap', 'heatmap1'),
+                               ('loading-junction-heatmap', 'heatmap2')):
+    app.clientside_callback(
+        "function(figure) { return 'auto'; }",
+        dash.dependencies.Output(_loading_id, 'display', allow_duplicate=True),
+        [dash.dependencies.Input(_graph_id, 'figure')],
+        prevent_initial_call=True
+    )
+
+
+# Hover text of the structure plot's panel header in custom mode: where the transcripts and junctions of
+# the plot on screen come from (create_user_data_structure_plot() leaves it in the figure's layout.meta)
+app.clientside_callback(
+    """
+    function(junctionFigure, transcriptFigure, hideJunctions, mode) {
+        if (mode !== 'custom') { return ''; }
+        const hidden = Array.isArray(hideJunctions) ? hideJunctions.length > 0 : Boolean(hideJunctions);
+        const figure = hidden ? transcriptFigure : junctionFigure;
+        const lines = figure && figure.layout && figure.layout.meta && figure.layout.meta.source_info;
+        return Array.isArray(lines) ? lines.join('\\n') : '';
+    }
+    """,
+    dash.dependencies.Output('structure-plot-source-info', 'children'),
+    [dash.dependencies.Input('atse-map', 'figure'),
+     dash.dependencies.Input('top-barplot', 'figure'),
+     dash.dependencies.Input('hide-junctions-toggle', 'value'),
+     dash.dependencies.Input('custom-mode-store', 'data')]
+)
+
+
+# Server-side gene search for the custom-mode gene dropdown on the Query tab
+@app.callback(
+    dash.dependencies.Output('custom-mode-gene-dropdown', 'options'),
+    [dash.dependencies.Input('custom-mode-gene-dropdown', 'search_value')],
+    [dash.dependencies.State('custom-mode-gene-dropdown', 'value'),
+     dash.dependencies.State('user-dataset-store', 'data')],
+    prevent_initial_call=True
+)
+def search_custom_mode_genes(search_value, current_value, user_dataset_data):
+    """Update the custom-mode gene dropdown options while the user types"""
+    if not search_value:
+        raise PreventUpdate
+    try:
+        dataset = get_user_dataset(user_dataset_data)
+        if dataset is None:
+            raise PreventUpdate
+        return user_gene_options(dataset, search_value, current_value)
+    except UserDataError:
+        raise PreventUpdate
+
+
+# Changing the gene in custom mode (after the initial selection in the modal)
+@app.callback(
+    [dash.dependencies.Output('gene-search-dropdown', 'value', allow_duplicate=True),
+     dash.dependencies.Output('gene-search-dropdown', 'options', allow_duplicate=True)],
+    [dash.dependencies.Input('custom-mode-gene-dropdown', 'value')],
+    [dash.dependencies.State('custom-mode-store', 'data'),
+     dash.dependencies.State('gene-search-dropdown', 'value')],
+    prevent_initial_call=True
+)
+def sync_custom_gene_to_main_dropdown(custom_gene, mode, current_gene):
+    """When user changes gene in custom mode, update main gene selection"""
+    if mode != 'custom' or not custom_gene or custom_gene == current_gene:
+        raise PreventUpdate
+    return custom_gene, [{'label': custom_gene, 'value': custom_gene, 'search': str(custom_gene).lower()}]
+
+
+###################################################################
+# COLOR PICKER POPUPS: CLOSE WITHOUT PICKING A COLOR
+###################################################################
+COLOR_POPUP_HIDDEN_STYLE = {
+    'position': 'fixed',
+    'zIndex': 10000,
+    'backgroundColor': '#ffffff',
+    'border': '2px solid #EDAE49',
+    'borderRadius': '10px',
+    'padding': '16px',
+    'boxShadow': '0 8px 24px rgba(90, 42, 145, 0.4)',
+    'display': 'none',
+    'width': '280px'
+}
+
+
+@app.callback(
+    dash.dependencies.Output('junction-color-picker-popup', 'style', allow_duplicate=True),
+    [dash.dependencies.Input('junction-color-close-btn', 'n_clicks')],
+    prevent_initial_call=True
+)
+def close_junction_color_popup(n_clicks):
+    """The X of the junction colour popup: close it and leave the junction's colour as it was"""
+    if not n_clicks:
+        raise PreventUpdate
+    return COLOR_POPUP_HIDDEN_STYLE
+
+
+@app.callback(
+    dash.dependencies.Output('transcript-color-picker-popup', 'style', allow_duplicate=True),
+    [dash.dependencies.Input('transcript-color-close-btn', 'n_clicks')],
+    prevent_initial_call=True
+)
+def close_transcript_color_popup(n_clicks):
+    """The X of the transcript colour popup: close it and leave the transcript's colour as it was"""
+    if not n_clicks:
+        raise PreventUpdate
+    return COLOR_POPUP_HIDDEN_STYLE
+
+
+###################################################################
+# COLOR BY ABUNDANCE OPTIONS (differ between Isoform Gazer data and user data)
+###################################################################
+DATABASE_ABUNDANCE_OPTIONS = [
+    {'label': ' Average Abundance', 'value': 'average'},
+    {'label': ' Tissue Abundance', 'value': 'tissue'},
+    {'label': ' Organ Abundance', 'value': 'organ'}
+]
+# User data has sample groups (the tissue / cell line part of the sample column names) and no organs.
+# The value stays 'tissue' so the rest of the abundance logic is shared with the built-in data.
+USER_ABUNDANCE_OPTIONS = [
+    {'label': ' Average Abundance', 'value': 'average'},
+    {'label': ' Sample Group Abundance', 'value': 'tissue'}
+]
+
+
+@app.callback(
+    [dash.dependencies.Output('abundance-color-type-radio', 'options'),
+     dash.dependencies.Output('tissue-abundance-label', 'children'),
+     dash.dependencies.Output('tissue-abundance-description', 'children'),
+     dash.dependencies.Output('abundance-color-type-radio', 'value', allow_duplicate=True)],
+    [dash.dependencies.Input('custom-mode-store', 'data')],
+    [dash.dependencies.State('abundance-color-type-radio', 'value')],
+    prevent_initial_call=True
+)
+def update_abundance_option_labels(mode, current_value):
+    """Custom user data: no 'Organ Abundance', and tissues are called sample groups"""
+    if mode == 'custom':
+        return (USER_ABUNDANCE_OPTIONS,
+                'Select Sample Group',
+                'Choose which sample group to color transcripts by',
+                'average' if current_value == 'organ' else no_update)
+    return (DATABASE_ABUNDANCE_OPTIONS,
+            'Select Tissue',
+            'Choose which tissue to color transcripts by',
+            no_update)
+
+
+###################################################################
+# CUSTOM TAB: ONLY THE OPTIONS AN UPLOAD CAN ACTUALLY USE
+###################################################################
+def user_control_capabilities(dataset):
+    """
+    What the Custom tab can offer for an upload, from what was uploaded and from the sample column
+    names of its counts matrices ({sample_id}[_{tissue}][_rep{N}]_{type}):
+      - 'psi':               junctions come with short-read counts, so they have a PSI to colour by
+      - 'abundance':         transcripts come with long-read counts, so they have a TPM to colour by
+      - 'averaging':         kinds of sample averaging the long-read clustergram supports
+                             ('tissue' and / or 'replicate')
+      - 'longread_tissues':  the long-read sample columns name a tissue / sample group
+      - 'shortread_tissues': the short-read sample columns name a cell type / tissue
+    """
+    capabilities = {'psi': False, 'abundance': False, 'averaging': [],
+                    'longread_tissues': False, 'shortread_tissues': False}
+    if dataset is None:
+        return capabilities
+    longread = dataset.expression(LONGREAD) if dataset.has_longread_counts else None
+    shortread = dataset.expression(SHORTREAD) if dataset.has_shortread_counts else None
+    capabilities['psi'] = shortread is not None
+    capabilities['abundance'] = longread is not None and not longread.is_junction_level
+    if longread is not None:
+        capabilities['longread_tissues'] = bool(longread.has_sample_groups)
+        if longread.has_sample_groups:
+            capabilities['averaging'].append('tissue')
+        if longread.has_replicates:
+            capabilities['averaging'].append('replicate')
+    capabilities['shortread_tissues'] = bool(shortread is not None and shortread.has_sample_groups)
+    return capabilities
+
+
+@app.callback(
+    [dash.dependencies.Output('color-junctions-by-psi-block', 'style'),
+     dash.dependencies.Output('color-by-abundance-block', 'style'),
+     dash.dependencies.Output('collapse-tissue-block', 'style'),
+     dash.dependencies.Output('show-labels-block', 'style'),
+     dash.dependencies.Output('show-celltype-labels-block', 'style'),
+     dash.dependencies.Output('collapse-tissue-toggle', 'options'),
+     dash.dependencies.Output('collapse-tissue-toggle', 'value')],
+    [dash.dependencies.Input('custom-mode-store', 'data'),
+     dash.dependencies.Input('user-data-version-store', 'data')],
+    [dash.dependencies.State('user-dataset-store', 'data'),
+     dash.dependencies.State('collapse-tissue-toggle', 'value')],
+    prevent_initial_call=True
+)
+def configure_custom_tab_for_user_data(mode, version, user_dataset_data, averaging):
+    """
+    Custom tab for uploaded data: hide the options the upload has no data for.
+      - 'Color by Average PSI' needs short-read counts (junctions imputed from long reads have no PSI)
+      - 'Color by Abundance' needs long-read counts (short-read transcripts are not coloured by TPM)
+      - 'Isoform Clustermap Sample Averaging' offers 'By Tissue' / 'By Replicate' only when the long-read
+        sample columns name tissues / replicates, and is hidden when they name neither
+      - 'Tissue Labels' needs tissues in the long-read sample columns
+      - 'Cell Type Labels' needs short-read counts whose sample columns name a cell type / tissue
+    The Isoform Gazer data gets every option back.
+    """
+    shown, hidden = {}, {'display': 'none'}
+    database_options = (shown, shown, shown, shown, shown, DATABASE_AVERAGING_OPTIONS)
+    triggered = {item['prop_id'].split('.')[0] for item in (callback_context.triggered or [])}
+    if mode != 'custom':
+        if 'custom-mode-store' not in triggered:
+            raise PreventUpdate
+        return database_options + ('replicate',)  # back to the built-in default
+
+    try:
+        capabilities = user_control_capabilities(get_user_dataset(user_dataset_data))
+    except Exception as e:
+        print(f"Could not read the upload's sample information: {e}")
+        return database_options + (no_update,)
+
+    options = [{'label': 'None', 'value': 'all'}]
+    if 'tissue' in capabilities['averaging']:
+        options.append({'label': 'By Tissue', 'value': 'tissue'})
+    if 'replicate' in capabilities['averaging']:
+        options.append({'label': 'By Replicate', 'value': 'replicate'})
+    # no averaging by default; a choice made for this upload is kept while it stays available
+    keep = 'custom-mode-store' not in triggered and averaging in capabilities['averaging']
+    return (shown if capabilities['psi'] else hidden,
+            shown if capabilities['abundance'] else hidden,
+            shown if capabilities['averaging'] else hidden,
+            shown if capabilities['longread_tissues'] else hidden,
+            shown if capabilities['shortread_tissues'] else hidden,
+            options,
+            averaging if keep else 'all')
+
+
+###################################################################
+# USER DATA SUMMARY BLOCKS
+###################################################################
+@app.callback(
+    [dash.dependencies.Output('custom-gene-level-summary', 'children'),
+     dash.dependencies.Output('custom-orf-level-summary', 'children')],
+    [dash.dependencies.Input('gene-search-dropdown', 'value'),
+     dash.dependencies.Input('user-data-version-store', 'data')],
+    [dash.dependencies.State('custom-mode-store', 'data'),
+     dash.dependencies.State('user-dataset-store', 'data')],
+    prevent_initial_call=True
+)
+def update_custom_summary_blocks(selected_gene, version, custom_mode, user_dataset_data):
+    """
+    Gene-Level and ORF-Level summaries for user data: the Isoform Gazer reference values of the gene
+    (protein category, reference perplexity, ORF-level values) next to the metrics computed from the
+    upload itself (perplexity via isoplex).
+    """
+    if custom_mode != 'custom':
+        raise PreventUpdate
+
+    def placeholder(text):
+        return [html.P(text, className='summary-placeholder')]
+
+    try:
+        dataset = get_user_dataset(user_dataset_data)
+        if dataset is None or not selected_gene:
+            return placeholder("Select a gene to view summary information"), placeholder("Select a gene to view summary information")
+        if not dataset.has_gene(selected_gene):
+            return placeholder("Gene not found in the uploaded data"), placeholder("Gene not found in the uploaded data")
+
+        started = time.time()
+        summary = dataset.gene_summary(selected_gene, get_reference_gene_summary(selected_gene, dataset.species))
+        log_user_data('summary blocks', selected_gene, started)
+
+        def render(items):
+            blocks = []
+            for label, value in items:
+                if label == 'Gene Protein Category:':
+                    value_component = format_protein_category(value)
+                    label = protein_category_label(value)
+                else:
+                    value_component = html.Span(value, className='summary-value')
+                blocks.append(html.Div(className='summary-item', children=[
+                    html.Span(label, className='summary-label'),
+                    value_component
+                ]))
+            return blocks
+
+        gene_summary = render(summary['gene'])
+        if summary['orf']:
+            orf_summary = render(summary['orf'])
+        else:
+            orf_summary = placeholder("ORF-level reference values are not available for this gene")
+        return gene_summary, orf_summary
+
+    except Exception as e:
+        print(f"Error updating custom summary blocks: {e}")
+        traceback.print_exc()
+        return placeholder("Error loading summary data"), placeholder("Error loading summary data")
+
+
+###################################################################
+# USER DATA MASTER TABLES
+###################################################################
+@app.callback(
+    [dash.dependencies.Output('isoform-full-data-store', 'data', allow_duplicate=True),
+     dash.dependencies.Output('junction-full-data-store', 'data', allow_duplicate=True)],
+    [dash.dependencies.Input('gene-search-dropdown', 'value'),
+     dash.dependencies.Input('user-data-version-store', 'data'),
+     dash.dependencies.Input('left_data_table', 'sort_by'),
+     dash.dependencies.Input('right_data_table', 'sort_by'),
+     dash.dependencies.Input('left-table-applied-filter-store', 'data'),
+     dash.dependencies.Input('right-table-applied-filter-store', 'data')],
+    [dash.dependencies.State('custom-mode-store', 'data'),
+     dash.dependencies.State('user-dataset-store', 'data')],
+    prevent_initial_call=True
+)
+def prepare_user_data_for_master_tables(selected_gene, version, left_sort_by, right_sort_by,
+                                        left_filter_query, right_filter_query, custom_mode, user_dataset_data):
+    """
+    Master tables for user data: build the isoform / junction rows of the selected gene and apply the
+    table filters and sorting in memory (the built-in data does this with SQL queries instead).
+    """
+    if custom_mode != 'custom':
+        raise PreventUpdate
+
+    try:
+        dataset = get_user_dataset(user_dataset_data)
+        if dataset is None or not selected_gene:
+            return [], []
+
+        started = time.time()
+        reference = get_reference_gene_annotation(selected_gene, dataset.species)
+        isoform_columns, _ = dataset.isoform_columns()
+        junction_columns, _ = dataset.junction_columns()
+        isoform_rows = apply_table_query(dataset.isoform_table(selected_gene, reference),
+                                         isoform_columns, left_filter_query, left_sort_by)
+        junction_rows = apply_table_query(dataset.junction_table(selected_gene, reference),
+                                          junction_columns, right_filter_query, right_sort_by)
+        log_user_data(f'master tables ({len(isoform_rows)} isoforms, {len(junction_rows)} junctions)', selected_gene, started)
+        return isoform_rows, junction_rows
+
+    except Exception as e:
+        print(f"Error preparing user data master tables: {e}")
+        traceback.print_exc()
+        return [], []
+
+
+###################################################################
+# DYNAMIC LAYOUT CONTROL FOR CUSTOM USER DATA
+###################################################################
+# Sections that are not needed for an upload are moved off-screen instead of being set to display:none.
+# The master tables are virtualized DataTables with fixed headers and the plots are responsive graphs: both
+# measure their own size in the browser, and a zero-sized (display:none) container can lock the page up.
+# An off-screen element keeps a real size but takes no space in the layout, so the remaining
+# clustergram / table still stretches to the full width.
+def offscreen_style(width='900px', height='600px'):
+    return {'position': 'absolute', 'left': '-20000px', 'top': '0px', 'width': width, 'height': height,
+            'maxWidth': 'none', 'overflow': 'hidden', 'visibility': 'hidden', 'pointerEvents': 'none'}
+
+
+@app.callback(
+    [dash.dependencies.Output('panels-container', 'style'),
+     dash.dependencies.Output('left-panel-wrapper', 'style'),
+     dash.dependencies.Output('right-panel-wrapper', 'style'),
+     dash.dependencies.Output('tables-section', 'style'),
+     dash.dependencies.Output('table1-container', 'style'),
+     dash.dependencies.Output('table2-container', 'style'),
+     dash.dependencies.Output('left-panel-header', 'children'),
+     dash.dependencies.Output('right-panel-header', 'children'),
+     dash.dependencies.Output('user-layout-stage-store', 'data')],
+    [dash.dependencies.Input('custom-mode-store', 'data'),
+     dash.dependencies.Input('user-data-version-store', 'data')],
+    [dash.dependencies.State('user-dataset-store', 'data')],
+    prevent_initial_call=True
+)
+def control_custom_data_layout(mode, version, user_dataset_data):
+    """
+    Adapt the main view to what the user uploaded:
+      - top:    structure plot (always)
+      - middle: long-read and/or short-read clustergram, only for modalities with a counts matrix;
+                a single clustergram spans the full width
+      - bottom: isoform (long-read) and/or junction (short-read) master table; a single table spans the full width
+    Switching back to the Isoform Gazer data restores the default side-by-side layout.
+    The table columns are configured afterwards by configure_master_table_columns().
+    """
+    stage = {'version': version, 'mode': mode}
+    default_layout = ({}, {}, {}, {}, {}, {}, DATABASE_LEFT_PANEL_TITLE, DATABASE_RIGHT_PANEL_TITLE, stage)
+    if mode != 'custom':
+        return default_layout
+
+    try:
+        dataset = get_user_dataset(user_dataset_data)
+        if dataset is None:
+            return default_layout
+
+        layout = dataset.layout_config()
+        full_width = {'maxWidth': '100%'}
+        show_left = layout['show_longread_clustergram']
+        show_right = layout['show_shortread_clustergram']
+
+        panels_style = {} if (show_left or show_right) else offscreen_style(width='1400px', height='900px')
+        if not (show_left or show_right):
+            left_panel_style, right_panel_style = {}, {}  # the whole clustergram row is off-screen
+        else:
+            left_panel_style = ({} if show_right else full_width) if show_left else offscreen_style()
+            right_panel_style = ({} if show_left else full_width) if show_right else offscreen_style()
+        # the tables normally tuck under the clustergram panels with a negative top margin
+        tables_style = {} if (show_left or show_right) else {'marginTop': '20px'}
+        left_table_style = {} if layout['show_isoform_table'] else offscreen_style()
+        right_table_style = {} if layout['show_junction_table'] else offscreen_style()
+
+        print(f"[USER DATA] layout: clustergrams long-read={show_left} short-read={show_right}, "
+              f"tables isoforms={layout['show_isoform_table']} junctions={layout['show_junction_table']}", flush=True)
+        return (
+            panels_style, left_panel_style, right_panel_style, tables_style, left_table_style, right_table_style,
+            panel_title(layout['longread_name'], 'long-read'), panel_title(layout['shortread_name'], 'short-read'),
+            stage
+        )
+
+    except Exception as e:
+        print(f"Error updating layout for custom data: {e}")
+        traceback.print_exc()
+        return default_layout
+
+
+@app.callback(
+    [dash.dependencies.Output('left_data_table', 'columns'),
+     dash.dependencies.Output('left_data_table', 'hidden_columns'),
+     dash.dependencies.Output('right_data_table', 'columns'),
+     dash.dependencies.Output('right_data_table', 'hidden_columns'),
+     dash.dependencies.Output('left_data_table', 'sort_by'),
+     dash.dependencies.Output('right_data_table', 'sort_by')],
+    [dash.dependencies.Input('user-layout-stage-store', 'data')],
+    [dash.dependencies.State('custom-mode-store', 'data'),
+     dash.dependencies.State('user-dataset-store', 'data')],
+    prevent_initial_call=True
+)
+def configure_master_table_columns(stage, mode, user_dataset_data):
+    """
+    Second layout step (runs once control_custom_data_layout() has been applied in the browser): give the
+    master tables the columns of the uploaded dataset, or restore the Isoform Gazer columns in database mode.
+    Sorting is reset because the previous sort column may not exist in the new set of columns.
+    """
+    default_columns = (ISOFORM_DB_COLUMNS, ISOFORM_DB_HIDDEN_COLUMNS,
+                       JUNCTION_DB_COLUMNS, JUNCTION_DB_HIDDEN_COLUMNS, [], [])
+    if mode != 'custom':
+        return default_columns
+
+    try:
+        dataset = get_user_dataset(user_dataset_data)
+        if dataset is None:
+            return default_columns
+        isoform_columns, isoform_hidden = dataset.isoform_columns()
+        junction_columns, junction_hidden = dataset.junction_columns()
+        print(f"[USER DATA] table columns: {len(isoform_columns)} isoform, {len(junction_columns)} junction", flush=True)
+        return isoform_columns, isoform_hidden, junction_columns, junction_hidden, [], []
+
+    except Exception as e:
+        print(f"Error configuring master table columns for custom data: {e}")
+        traceback.print_exc()
+        return default_columns
+
+
+###################################################################
 # VIEWPORT DIMENSIONS TRACKING
 ###################################################################
 # neede for individual junction coloring popup positioning
@@ -5056,6 +7433,57 @@ app.clientside_callback(
     """,
     dash.dependencies.Output('viewport-dimensions', 'data'),
     [dash.dependencies.Input('loading-delay-interval', 'n_intervals')]
+)
+
+# Clientside callback to prevent modal scroll jump on upload status updates
+app.clientside_callback(
+    """
+    function(longread_structure_status, longread_counts_status,
+             shortread_structure_status, shortread_counts_status,
+             modal_style) {
+        // Only run if modal is visible
+        if (!modal_style || modal_style.display === 'none') {
+            return window.dash_clientside.no_update;
+        }
+
+        // Find the modal body element
+        const modalBody = document.querySelector('.upload-modal-body');
+        if (!modalBody) {
+            return window.dash_clientside.no_update;
+        }
+
+        // Store current scroll position BEFORE React updates
+        const currentScroll = modalBody.scrollTop;
+
+        // Use requestAnimationFrame to check after DOM updates
+        requestAnimationFrame(() => {
+            // Check if scroll position changed unexpectedly
+            const scrollDiff = Math.abs(modalBody.scrollTop - currentScroll);
+
+            // If it jumped more than 50px, restore previous position
+            if (scrollDiff > 50) {
+                console.log('[Modal] Prevented scroll jump:', scrollDiff, 'px');
+                modalBody.scrollTop = currentScroll;
+            }
+
+            // Also scroll to top if we're in the long-read section
+            // This ensures the upload status is visible without scrolling down
+            const longreadSection = modalBody.querySelector('.upload-data-section-title');
+            if (longreadSection && currentScroll === 0) {
+                modalBody.scrollTop = 0;
+            }
+        });
+
+        return window.dash_clientside.no_update;
+    }
+    """,
+    dash.dependencies.Output('viewport-dimensions', 'data', allow_duplicate=True),
+    [dash.dependencies.Input('user-longread-structure-status', 'children'),
+     dash.dependencies.Input('user-longread-counts-status', 'children'),
+     dash.dependencies.Input('user-shortread-structure-status', 'children'),
+     dash.dependencies.Input('user-shortread-counts-status', 'children'),
+     dash.dependencies.State('upload-modal-container', 'style')],
+    prevent_initial_call=True
 )
 
 
@@ -5108,3 +7536,4 @@ if __name__ == '__main__':
     display_ascii_banner()
 
     app.run(debug=True, port=8050, use_reloader=False)
+    

@@ -1825,10 +1825,13 @@ def create_junction_exon_visualization(gene_data: dict,
             junction_labels.append(junction_id)
             junction_y_positions.append(junction_y_pos)
 
-            # Color priority: Average PSI color > user selected individual junction color > global color
-            if color_junctions_by_psi and (start, end) in junction_psi_data:
+            # Color priority: (1) user selected individual junction color; (2) Average PSI color; (3) Global color
+            if individual_junction_colors and junction_id in individual_junction_colors:
+                junction_fill_color = individual_junction_colors[junction_id]
+
+            # Average PSI color (only when enabled and the junction has a valid PSI value)
+            elif color_junctions_by_psi and (start, end) in junction_psi_data:
                 psi = junction_psi_data[(start, end)]
-                # only color if valid PSI value
                 if psi is not None and pd.notna(psi):
                     if psi_max > psi_min:
                         normalized = (psi - psi_min) / (psi_max - psi_min)
@@ -1837,15 +1840,8 @@ def create_junction_exon_visualization(gene_data: dict,
                     rgba = cmap(normalized)
                     junction_fill_color = f'rgba({int(rgba[0]*255)},{int(rgba[1]*255)},{int(rgba[2]*255)},{int(rgba[3]*255)})'
                 else:
-                    # if PSI is None or NaN, use individual color if available, otherwise global grey color
-                    if individual_junction_colors and junction_id in individual_junction_colors:
-                        junction_fill_color = individual_junction_colors[junction_id]
-                    else:
-                        junction_fill_color = junction_color
-
-            # Check if junction has an individual color override
-            elif individual_junction_colors and junction_id in individual_junction_colors:
-                junction_fill_color = individual_junction_colors[junction_id]
+                    # if PSI is None or NaN, fall back to the global grey color
+                    junction_fill_color = junction_color
             else:
                 junction_fill_color = junction_color
 
@@ -2014,7 +2010,7 @@ def create_junction_exon_visualization(gene_data: dict,
 
     fig.update_layout(
         title={
-            'text': f"Splice Junctions and Exons for Gene {gene_name} ({gene_id})<br>(Coordinates: {min_start} - {max_end}, Strand: {strand})",
+            'text': f"Splice Junctions and Transcripts for Gene {gene_name} ({gene_id})<br>(Coordinates: {min_start} - {max_end}, Strand: {strand})",
             'x': 0.5,
             'xanchor': 'center',
             'font': {'size': 18}
