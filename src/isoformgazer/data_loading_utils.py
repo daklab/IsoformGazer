@@ -1,474 +1,419 @@
 """
-Memory-efficient data loading utilities for IsoformGazer.
+Low-level file helpers for user-uploaded data in IsoformGazer.
 
-This module provides functions to handle large data files (up to 5GB)
-without loading everything into memory at once.
+Note that this has been implemented without Dash / Plotly specific calls for ease of unit testing! 
+
+ASSUMPTIONS ON COUNTS MATRIX FORMAT EXPECTED FROM USERS:
+----------------------------------------
+* Tab-delimited OR comma-delimited (auto-detected). 
+
+* Optionally the file can be gzipped.
+
+* First column MUST be named (a) ``transcript_id`` or (b) ``isoform_id``, and is assumed to hold 
+  the transcript identifiers. A junction-level short-read matrix uses ``junction_id`` instead.
+
+* A sample column is any column whose name ends in a count type: ``count`` / ``counts``
+  (raw counts, normalised to counts-per-million on the backend), ``cpm`` or ``tpm``
+  (already normalised, used as-is in processing). 
+
+* Sample column names must have one of the following formats, depending on the data included:
+  (1) ``{sample_id}_{sample group}_rep{N}_{count type}`` (e.g. ``ENCFF427JDY_HepG2_rep1_counts``,
+  ``Jurkat261013_Jurkat_rep4_cpm``, etc...);
+
+  (2) ``{sample_id}_rep{N}_{count type}`` when the samples are all replicates of the same sample 
+  group (e.g. ``donor1_rep2_TPM``);
+
+  (3) ``{sample_id}_{sample_group}_{count type}`` when the samples are grouped but not replicated 
+  (e.g. ``Jurkat261013_Jurkat_cpm``);
+
+  (4) ``{sample_id}_{count type}`` when the samples are not grouped (e.g. ``HG00097_cpm``), 
+  in which case each sample is its own group.
+
+* Every column that does not end in a count type is ignored as annotation, so matrices
+  that carry extra columns (``hash_id``, ``structural_category``, ...) can be accepted.
+
+* When the same sample has both a raw count column and a cpm/tpm column, the already
+  normalised one is used and the raw one ignored, so no sample's data is read/processed twice.
 """
 
-import pandas as pd
-import numpy as np
-import gzip
-import os
 import re
-from typing import Optional, Set, Dict, List, Tuple
+import gzip
+import io
+from typing import Dict, List, Optional, Tuple
+
+# count-type suffix (lower case) -> canonical count type
+COUNT_TYPE_ALIASES = {
+    'count': 'count',
+    'counts': 'count',
+    'cpm': 'cpm',
+    'tpm': 'tpm',
+}
+PSI_TYPE = 'psi'
+
+# Accepted names for the first column of a counts matrix (lower case). Either spelling of the
+# transcript-level name is fine; a junction-level short-read matrix uses JUNCTION_ID_COLUMN.
+TRANSCRIPT_ID_COLUMNS = ('transcript_id', 'isoform_id')
+JUNCTION_ID_COLUMN = 'junction_id'
 
 
 def is_gzipped(filepath: str) -> bool:
-    """Check if file is gzipped based on extension or magic bytes."""
-    if filepath.endswith('.gz'):
+    """Check if a file is gzipped based on its extension or magic bytes."""
+    if str(filepath).endswith('.gz'):
         return True
-    # Check magic bytes
     try:
-        with open(filepath, 'rb') as f:
-            return f.read(2) == b'\x1f\x8b'
-    except:
+        with open(filepath, 'rb') as handle:
+            return handle.read(2) == b'\x1f\x8b'
+    except OSError:
         return False
 
 
-def detect_separator(filepath: str, max_lines: int = 5) -> str:
-    """Detect the separator used in a file (tab, comma, etc.)."""
-    open_func = gzip.open if is_gzipped(filepath) else open
-    mode = 'rt' if is_gzipped(filepath) else 'r'
+def open_text(filepath: str) -> io.TextIOBase:
+    """Open a plain or gzipped text file for reading."""
+    if is_gzipped(filepath):
+        return gzip.open(filepath, 'rt', encoding='utf-8', errors='replace')
+    return open(filepath, 'r', encoding='utf-8', errors='replace')
 
-    try:
-        with open_func(filepath, mode) as f:
-            # Skip header lines starting with #
-            lines = []
-            for line in f:
-                if not line.startswith('#'):
-                    lines.append(line)
-                    if len(lines) >= max_lines:
+
+class _BackgroundDecompressor(io.RawIOBase):
+    """
+    A gzip file decompressed on a background thread and read like any binary stream.
+
+    zlib releases the interpreter lock while it works, so decompressing on one thread and parsing
+    on another uses two cores instead of one. For a large counts matrix, where decompression is
+    about half of the total cost, that nearly halves the time. Blocks are handed over through a
+    small bounded queue, so we keep memory use at a few blocks however large the file is.
+
+    A damaged archive raises the same exception from ``read`` that ``gzip`` itself would raise
+    (after everything before the damage has been delivered). Closing the stream early stops
+    the thread.
+    """
+
+    BLOCK_BYTES = 4 * 1024 * 1024
+    QUEUE_BLOCKS = 8
+
+    def __init__(self, raw):
+        super().__init__()
+        import queue
+        import threading
+        self._raw = raw
+        self._queue = queue.Queue(maxsize=self.QUEUE_BLOCKS)
+        self._stop = threading.Event()
+        self._block = memoryview(b'')
+        self._finished = False
+        self._thread = threading.Thread(target=self._decompress, name='gzip-reader', daemon=True)
+        self._thread.start()
+
+    def _put(self, item) -> bool:
+        import queue
+        while not self._stop.is_set():
+            try:
+                self._queue.put(item, timeout=0.2)
+                return True
+            except queue.Full:
+                continue
+        return False
+
+    def _decompress(self) -> None:
+        try:
+            with gzip.GzipFile(fileobj=self._raw) as source:
+                while True:
+                    block = source.read(self.BLOCK_BYTES)
+                    if not block:
                         break
+                    if not self._put(block):
+                        return
+            self._put(None)
+        except BaseException as exc:  # handed to the reading thread, which raises it
+            self._put(exc)
 
-            # Count separators
-            tab_count = sum(line.count('\t') for line in lines)
-            comma_count = sum(line.count(',') for line in lines)
+    def readable(self) -> bool:
+        return True
 
-            return '\t' if tab_count > comma_count else ','
-    except:
-        return '\t'  # Default to tab
+    def readinto(self, buffer) -> int:
+        while not len(self._block):
+            if self._finished:
+                return 0
+            item = self._queue.get()
+            if item is None:
+                self._finished = True
+                return 0
+            if isinstance(item, BaseException):
+                self._finished = True
+                raise item
+            self._block = memoryview(item)
+        n = min(len(buffer), len(self._block))
+        buffer[:n] = self._block[:n]
+        self._block = self._block[n:]
+        return n
+
+    def close(self) -> None:
+        if not self.closed:
+            self._stop.set()
+            try:
+                self._raw.close()
+            except Exception:
+                pass
+        super().close()
 
 
-def parse_counts_column_name(column_name: str) -> Optional[Dict[str, str]]:
+def open_binary_with_progress(filepath: str):
     """
-    Parse column name in format: {sample_id}_{tissue/cell_line}_{count_type}
+    Open a plain or gzipped file as a decompressed *binary* stream.
 
-    Args:
-        column_name: Column name to parse (e.g., "ENCFF427JDY_HepG2_counts")
-
-    Returns:
-        Dictionary with keys 'sample_id', 'tissue', 'count_type', or None if invalid
-        count_type will be normalized to 'count', 'cpm', or 'tpm'
-
-    Examples:
-        >>> parse_counts_column_name("ENCFF427JDY_HepG2_counts")
-        {'sample_id': 'ENCFF427JDY', 'tissue': 'HepG2', 'count_type': 'count'}
-        >>> parse_counts_column_name("ENCFF429VVB_K562_tpm")
-        {'sample_id': 'ENCFF429VVB', 'tissue': 'K562', 'count_type': 'tpm'}
-        >>> parse_counts_column_name("Jurkat261013_Jurkat_cpm")
-        {'sample_id': 'Jurkat261013', 'tissue': 'Jurkat', 'count_type': 'cpm'}
+    Returns ``(stream, fraction_read)`` where ``fraction_read()`` reports how much of
+    the file on disk has been consumed so far (0-1), which works for gzipped files too
+    because it looks at the position in the compressed file. Gzipped files are
+    decompressed on a background thread (see ``_BackgroundDecompressor``).
     """
-    # Pattern: {sample_id}_{tissue}_{count_type}
-    # We split by underscore and take the last part as count_type
-    parts = column_name.split('_')
+    import os
+    size = max(1, os.path.getsize(filepath))
+    raw = open(filepath, 'rb')
+    if is_gzipped(filepath):
+        stream = io.BufferedReader(_BackgroundDecompressor(raw), buffer_size=1024 * 1024)
+    else:
+        stream = raw
 
-    if len(parts) < 3:
+    def fraction_read() -> float:
+        try:
+            return min(1.0, raw.tell() / size)
+        except (OSError, ValueError):
+            return 1.0
+
+    return stream, fraction_read
+
+
+def detect_separator(filepath: str, max_lines: int = 5) -> str:
+    """Detect whether a delimited text file uses tabs or commas."""
+    try:
+        lines = []
+        with open_text(filepath) as handle:
+            for line in handle:
+                if line.startswith('#') or not line.strip():
+                    continue
+                lines.append(line)
+                if len(lines) >= max_lines:
+                    break
+        tab_count = sum(line.count('\t') for line in lines)
+        comma_count = sum(line.count(',') for line in lines)
+        return '\t' if tab_count >= comma_count else ','
+    except OSError:
+        return '\t'
+
+
+# Optional replicate token of a sample column name: rep1, Rep02, ...
+_REPLICATE_TOKEN_RE = re.compile(r'^rep(\d+)$', re.IGNORECASE)
+
+
+def parse_counts_column_name(column_name: str, allow_psi: bool = False) -> Optional[Dict]:
+    """
+    Parse a sample column name.
+
+    Accepted formats (the tissue / sample group and the replicate number are both optional)::
+
+        {sample_id}_{tissue}_rep{N}_{type}      {sample_id}_{tissue}_{type}
+        {sample_id}_rep{N}_{type}               {sample_id}_{type}
+
+    The count type is the last ``_``-separated token and an optional ``rep{N}`` token comes
+    right before it. Of what is left, the last token is the tissue / sample group when there
+    are two or more tokens (so sample IDs may contain underscores and group names may not).
+    A single token (sample ID of an ungrouped sample) becomes its own group.
+
+    Returns: dict with ``sample_id``, ``tissue`` (the sample group; the sample ID itself
+    when the name carries no group), ``has_group``, ``replicate`` (the replicate number as
+    text, ``None`` without a ``rep{N}`` token), ``replicate_group`` (the name shared by the
+    replicates of one sample), ``count_type`` (``count``, ``cpm``, ``tpm`` or - only when
+    ``allow_psi`` - ``psi``) and ``label``, or ``None`` when the name does not end in a
+    count type.
+
+    >>> parse_counts_column_name("ENCFF427JDY_HepG2_counts")['count_type']
+    'count'
+    >>> parse_counts_column_name("Jurkat261013_Jurkat_cpm")['tissue']
+    'Jurkat'
+    >>> parse_counts_column_name("HG00097_cpm")['has_group']
+    False
+    >>> parsed = parse_counts_column_name("donor1_liver_rep2_TPM")
+    >>> parsed['tissue'], parsed['replicate'], parsed['replicate_group'], parsed['label']
+    ('liver', '2', 'donor1_liver', 'donor1_liver_rep2')
+    >>> parsed = parse_counts_column_name("donor1_rep2_counts")
+    >>> parsed['has_group'], parsed['replicate'], parsed['replicate_group']
+    (False, '2', 'donor1')
+    >>> parse_counts_column_name("hash_id") is None
+    True
+    """
+    parts = str(column_name).strip().split('_')
+    if len(parts) < 2:
         return None
 
-    # Last part should be the count type
-    count_type = parts[-1].lower()
-
-    # Validate count type - accept 'count', 'counts', 'cpm', or 'tpm'
-    valid_types = {'count', 'counts', 'cpm', 'tpm'}
-    if count_type not in valid_types:
+    suffix = parts[-1].lower()
+    if suffix in COUNT_TYPE_ALIASES:
+        count_type = COUNT_TYPE_ALIASES[suffix]
+    elif allow_psi and suffix == PSI_TYPE:
+        count_type = PSI_TYPE
+    else:
         return None
 
-    # Normalize 'counts' to 'count'
-    if count_type == 'counts':
-        count_type = 'count'
+    body = parts[:-1]
+    replicate = None
+    replicate_match = _REPLICATE_TOKEN_RE.match(body[-1]) if len(body) >= 2 else None
+    if replicate_match:
+        replicate = replicate_match.group(1)
+        body = body[:-1]
 
-    # Everything before the last part is split between sample_id and tissue
-    # We take the second-to-last as tissue, and everything before as sample_id
-    tissue = parts[-2]
-    sample_id = '_'.join(parts[:-2])
+    if len(body) == 1:
+        sample_id = body[0]
+        if not sample_id:
+            return None
+        # no group in the name: the sample is its own group
+        tissue, has_group, replicate_group = sample_id, False, sample_id
+    else:
+        tissue = body[-1]
+        sample_id = '_'.join(body[:-1])
+        if not tissue or not sample_id:
+            return None
+        has_group, replicate_group = True, f'{sample_id}_{tissue}'
 
     return {
         'sample_id': sample_id,
         'tissue': tissue,
-        'count_type': count_type
+        'has_group': has_group,
+        'replicate': replicate,
+        'replicate_group': replicate_group,
+        'count_type': count_type,
+        'label': replicate_group if replicate is None else f'{replicate_group}_rep{replicate}',
     }
 
 
-def normalize_counts_to_cpm(counts: pd.Series) -> pd.Series:
+# Preference when one sample has several columns: an already normalised value beats raw counts
+COUNT_TYPE_PREFERENCE = (PSI_TYPE, 'tpm', 'cpm', 'count')
+
+
+def classify_counts_columns(columns: List, allow_psi: bool = False) -> Dict:
     """
-    Normalize raw counts to counts per million (CPM).
+    Split the columns that follow a counts matrix's identifier column into samples and annotation.
 
-    Args:
-        counts: Series of raw count values
+    ``columns`` are the column names as they appear in the file (everything after the first
+    column). A column is a sample when its name ends in a count type (see
+    ``parse_counts_column_name``); every other column is annotation and is ignored. Where one
+    sample has several columns, the most processed value wins (psi > tpm > cpm > raw counts)
+    so that a matrix carrying both ``_counts`` and ``_cpm`` for each sample is read once.
 
-    Returns:
-        Series of CPM-normalized values
-
-    Formula:
-        CPM = (count / sum_of_all_counts) * 1,000,000
+    Returns a dict with:
+        ``samples``:     one entry per sample, in the order the columns appear, each with
+                         ``column`` (the name exactly as in the file), ``sample_id``,
+                         ``tissue``, ``has_group``, ``replicate``, ``replicate_group``,
+                         ``count_type``, ``label`` and ``was_normalized`` (True when raw
+                         counts will be scaled to CPM)
+        ``ignored``:     names of the annotation columns that were skipped
+        ``superseded``:  names of sample columns dropped in favour of a better column for the
+                         same sample, as ``(dropped, kept)`` pairs
     """
-    total_counts = counts.sum()
-    if total_counts == 0:
-        return counts  # Avoid division by zero
+    by_sample: Dict[tuple, Dict[str, Dict]] = {}
+    order: List[tuple] = []
+    ignored: List[str] = []
 
-    return (counts / total_counts) * 1_000_000
-
-
-def process_counts_matrix_columns(df: pd.DataFrame) -> Tuple[pd.DataFrame, Dict[str, Dict]]:
-    """
-    Process counts matrix columns: parse column names and normalize raw counts.
-
-    This function:
-    1. Parses all column names to extract sample_id, tissue, and count_type
-    2. Normalizes any raw count columns to CPM
-    3. Returns the processed dataframe with metadata about each column
-
-    Args:
-        df: DataFrame with counts matrix (columns are samples, index is transcript_id)
-
-    Returns:
-        Tuple of (processed_df, column_metadata)
-        - processed_df: DataFrame with normalized values where needed
-        - column_metadata: Dict mapping column names to their parsed metadata
-
-    Example:
-        >>> df = pd.DataFrame({
-        ...     'transcript_id': ['ENST001', 'ENST002'],
-        ...     'Sample1_HepG2_counts': [100, 200],
-        ...     'Sample2_K562_tpm': [10.5, 20.3]
-        ... })
-        >>> processed_df, metadata = process_counts_matrix_columns(df)
-    """
-    processed_df = df.copy()
-    column_metadata = {}
-
-    for col in df.columns:
-        # Skip non-expression columns
-        if col in ['transcript_id', 'gene_name', 'gene_id']:
-            continue
-
-        # Parse column name
-        parsed = parse_counts_column_name(col)
+    for column in columns:
+        name = str(column).strip()
+        parsed = parse_counts_column_name(name, allow_psi=allow_psi)
         if parsed is None:
-            print(f"[WARNING] Could not parse column name: {col} (skipping)")
+            ignored.append(name)
             continue
+        key = (parsed['sample_id'], parsed['tissue'], parsed['replicate'])
+        if key not in by_sample:
+            by_sample[key] = {}
+            order.append(key)
+        parsed['column'] = column
+        parsed['name'] = name
+        # keep the first column of each type (a repeated name is the file's own duplicate)
+        by_sample[key].setdefault(parsed['count_type'], parsed)
 
-        column_metadata[col] = parsed
+    samples: List[Dict] = []
+    superseded: List[Tuple[str, str]] = []
+    used_labels = set()
 
-        # Normalize raw counts to CPM if needed
-        if parsed['count_type'] == 'count':
-            print(f"[NORMALIZATION] Converting raw counts to CPM for column: {col}")
-            processed_df[col] = normalize_counts_to_cpm(df[col])
-            # Update metadata to reflect normalization
-            column_metadata[col]['count_type'] = 'cpm'
-            column_metadata[col]['was_normalized'] = True
-        else:
-            column_metadata[col]['was_normalized'] = False
+    for key in order:
+        candidates = by_sample[key]
+        chosen_type = next((t for t in COUNT_TYPE_PREFERENCE if t in candidates), None)
+        if chosen_type is None:  # cannot happen: every entry has a known type
+            continue
+        chosen = candidates[chosen_type]
+        for count_type, other in candidates.items():
+            if count_type != chosen_type:
+                superseded.append((other['name'], chosen['name']))
 
-    return processed_df, column_metadata
+        label = chosen['label']
+        base, n = label, 2
+        while label in used_labels:  # two different samples with the same display name
+            label = f'{base}_{n}'
+            n += 1
+        used_labels.add(label)
+
+        samples.append({
+            'column': chosen['column'],
+            'name': chosen['name'],
+            'sample_id': chosen['sample_id'],
+            'tissue': chosen['tissue'],
+            'has_group': chosen['has_group'],
+            'replicate': chosen['replicate'],
+            'replicate_group': chosen['replicate_group'],
+            'count_type': chosen_type,
+            'label': label,
+            'was_normalized': chosen_type == 'count',
+        })
+
+    return {'samples': samples, 'ignored': ignored, 'superseded': superseded}
 
 
-def extract_genes_from_counts_chunked(
-    counts_path: str,
-    gene_col: str = 'gene_name',
-    chunksize: int = 10000
-) -> Set[str]:
-    """
-    Extract unique gene names from counts matrix using chunked reading.
-
-    This avoids loading the entire file into memory at once.
-
-    Args:
-        counts_path: Path to counts matrix file
-        gene_col: Name of the column containing gene names
-        chunksize: Number of rows to read at a time
-
-    Returns:
-        Set of unique gene names
-    """
-    genes = set()
+def read_counts_header(counts_path: str) -> List[str]:
+    """Return the column names of a counts matrix without reading its body."""
     sep = detect_separator(counts_path)
-
-    try:
-        # Read in chunks to avoid memory issues
-        for chunk in pd.read_csv(
-            counts_path,
-            sep=sep,
-            usecols=[gene_col],
-            chunksize=chunksize,
-            compression='gzip' if is_gzipped(counts_path) else None,
-            low_memory=True
-        ):
-            genes.update(chunk[gene_col].dropna().unique())
-
-    except Exception as e:
-        print(f"Error extracting genes from counts matrix (chunked): {e}")
-        # Fallback: try without chunking but limit rows
-        try:
-            df = pd.read_csv(
-                counts_path,
-                sep=sep,
-                usecols=[gene_col],
-                nrows=100000,  # Limit to first 100k rows as fallback
-                compression='gzip' if is_gzipped(counts_path) else None
-            )
-            genes = set(df[gene_col].dropna().unique())
-            print(f"Fallback: extracted {len(genes)} genes from first 100k rows")
-        except Exception as e2:
-            print(f"Fallback also failed: {e2}")
-
-    return genes
+    with open_text(counts_path) as handle:
+        for line in handle:
+            if not line.strip():
+                continue
+            return [name.strip().strip('"').strip("'") for name in line.rstrip('\r\n').split(sep)]
+    return []
 
 
-def get_file_line_count_estimate(filepath: str, sample_size: int = 1000) -> int:
+def validate_counts_matrix_format(counts_path: str, allow_junction_ids: bool = False) -> Tuple[bool, str]:
     """
-    Estimate total line count by sampling the file.
-    This is much faster than counting all lines for large files.
+    Check the header of a counts matrix against the expected format.
+
+    Only the header line is read, so this is cheap enough to run the moment an
+    upload finishes.
+
+    Returns ``(is_valid, error_message)``.
     """
     try:
-        file_size = os.path.getsize(filepath)
-        open_func = gzip.open if is_gzipped(filepath) else open
-        mode = 'rt' if is_gzipped(filepath) else 'r'
+        columns = read_counts_header(counts_path)
+    except Exception as exc:  # unreadable / not text
+        return False, f"Could not read the file: {exc}"
 
-        with open_func(filepath, mode) as f:
-            # Read sample lines
-            lines_read = 0
-            bytes_read = 0
-            for line in f:
-                lines_read += 1
-                bytes_read += len(line.encode('utf-8'))
-                if lines_read >= sample_size:
-                    break
+    if not columns:
+        return False, "The file appears to be empty."
 
-            if bytes_read == 0:
-                return 0
-
-            # Estimate total lines
-            avg_bytes_per_line = bytes_read / lines_read
-            estimated_lines = int(file_size / avg_bytes_per_line)
-            return estimated_lines
-    except:
-        return 0
-
-
-def read_counts_matrix_for_transcripts(
-    counts_path: str,
-    transcript_ids: List[str],
-    chunksize: int = 5000,
-    normalize: bool = True
-) -> pd.DataFrame:
-    """
-    Read counts matrix but only keep rows for specified transcript IDs.
-    Uses chunked reading to avoid loading the entire file.
-
-    This function:
-    1. Reads the counts matrix in chunks for memory efficiency
-    2. Filters for specified transcript IDs
-    3. Parses column names to extract sample metadata
-    4. Normalizes raw counts to CPM if normalize=True
-
-    Args:
-        counts_path: Path to counts matrix file (tab or comma delimited)
-        transcript_ids: List of transcript IDs to extract
-        chunksize: Number of rows to read at a time
-        normalize: If True, normalize raw counts to CPM (default: True)
-
-    Returns:
-        DataFrame with only the requested transcripts, normalized if applicable
-    """
-    transcript_set = set(transcript_ids)
-    sep = detect_separator(counts_path)
-    result_chunks = []
-
-    try:
-        # Read in chunks, filtering as we go
-        for chunk in pd.read_csv(
-            counts_path,
-            sep=sep,
-            index_col=0,
-            chunksize=chunksize,
-            compression='gzip' if is_gzipped(counts_path) else None,
-            low_memory=True
-        ):
-            # Filter for transcript IDs we care about
-            matching_rows = chunk.index.isin(transcript_set)
-            if matching_rows.any():
-                result_chunks.append(chunk[matching_rows])
-
-        if not result_chunks:
-            return pd.DataFrame()
-
-        df = pd.concat(result_chunks)
-
-        # Apply column processing and normalization if requested
-        if normalize:
-            processed_df, column_metadata = process_counts_matrix_columns(df)
-            return processed_df
-        else:
-            return df
-
-    except Exception as e:
-        print(f"Error reading counts matrix (chunked): {e}")
-        import traceback
-        traceback.print_exc()
-        return pd.DataFrame()
-
-
-def read_counts_matrix_summary_stats(
-    counts_path: str,
-    chunksize: int = 5000
-) -> Dict:
-    """
-    Calculate summary statistics for a counts matrix without loading it entirely.
-
-    Returns:
-        Dictionary with summary stats (num_features, num_samples, etc.)
-    """
-    sep = detect_separator(counts_path)
-    stats = {
-        'num_features': 0,
-        'num_samples': 0,
-        'has_gene_name': False,
-        'sample_names': []
-    }
-
-    try:
-        # Read first chunk to get column info
-        first_chunk = pd.read_csv(
-            counts_path,
-            sep=sep,
-            index_col=0,
-            nrows=1,
-            compression='gzip' if is_gzipped(counts_path) else None
+    if len(columns) < 2:
+        return False, (
+            "Only one column was found. The matrix must be tab- or comma-delimited with a "
+            "'transcript_id' (or 'isoform_id') column followed by at least one sample column."
         )
 
-        stats['num_samples'] = len(first_chunk.columns)
-        stats['sample_names'] = list(first_chunk.columns)
-        stats['has_gene_name'] = 'gene_name' in first_chunk.columns
+    id_column = columns[0].lower()
+    allowed_ids = list(TRANSCRIPT_ID_COLUMNS) + ([JUNCTION_ID_COLUMN] if allow_junction_ids else [])
+    if id_column not in allowed_ids:
+        expected = "' or '".join(allowed_ids)
+        return False, f"The first column must be named '{expected}' (found '{columns[0]}')."
 
-        # Estimate number of features
-        estimated_lines = get_file_line_count_estimate(counts_path)
-        stats['num_features'] = max(1, estimated_lines - 1)  # Subtract header
+    allow_psi = allow_junction_ids and id_column == JUNCTION_ID_COLUMN
+    classified = classify_counts_columns(columns[1:], allow_psi=allow_psi)
 
-    except Exception as e:
-        print(f"Error calculating summary stats: {e}")
-
-    return stats
-
-
-def read_psi_matrix_for_gene(
-    psi_path: str,
-    gene_name: str,
-    chunksize: int = 5000
-) -> pd.DataFrame:
-    """
-    Read PSI matrix but only keep rows for junctions from a specific gene.
-    Uses chunked reading for memory efficiency.
-
-    Args:
-        psi_path: Path to PSI matrix file
-        gene_name: Gene name to filter for
-        chunksize: Number of rows to read at a time
-
-    Returns:
-        DataFrame with only junctions from the specified gene
-    """
-    sep = detect_separator(psi_path)
-    result_chunks = []
-
-    try:
-        # Read in chunks, filtering as we go
-        for chunk in pd.read_csv(
-            psi_path,
-            sep=sep,
-            index_col=0,
-            chunksize=chunksize,
-            compression='gzip' if is_gzipped(psi_path) else None,
-            low_memory=True
-        ):
-            # Filter for junctions from this gene (gene_name is first part of junction_id)
-            mask = chunk.index.astype(str).str.startswith(f'{gene_name}_')
-            if mask.any():
-                result_chunks.append(chunk[mask])
-
-        if result_chunks:
-            return pd.concat(result_chunks)
-        else:
-            return pd.DataFrame()
-
-    except Exception as e:
-        print(f"Error reading PSI matrix (chunked): {e}")
-        return pd.DataFrame()
-
-
-def validate_counts_matrix_format(counts_path: str) -> Tuple[bool, str]:
-    """
-    Validate that a counts matrix has the expected format.
-
-    Expected format:
-    - First column: 'transcript_id' (transcript identifiers)
-    - Second column: 'gene_name' (gene names, required for filtering)
-    - Subsequent columns: {sample_id}_{tissue}_{count_type} format
-      where count_type is one of: 'count', 'counts', 'cpm', 'tpm'
-
-    Returns:
-        (is_valid, error_message)
-    """
-    try:
-        sep = detect_separator(counts_path)
-
-        # Read just the first few rows
-        df = pd.read_csv(
-            counts_path,
-            sep=sep,
-            nrows=5,
-            compression='gzip' if is_gzipped(counts_path) else None
+    if not classified['samples']:
+        types = "'_counts', '_cpm' or '_tpm'" + (", or '_psi'" if allow_psi else '')
+        shown = ', '.join(f"'{c}'" for c in classified['ignored'][:3])
+        more = f" (+{len(classified['ignored']) - 3} more)" if len(classified['ignored']) > 3 else ''
+        return False, (
+            f"No sample columns were found. Every sample column's name must end in {types}, "
+            "as in 'ENCFF427JDY_HepG2_counts' (sample, sample group, type) or 'HG00097_cpm' "
+            f"(sample, type). The columns found were: {shown}{more}."
         )
 
-        if df.empty:
-            return False, "File appears to be empty"
-
-        if len(df.columns) < 3:
-            return False, "File must have at least 3 columns (transcript_id + gene_name + at least 1 sample)"
-
-        # Check if first column is named 'transcript_id'
-        first_col = df.columns[0]
-        if first_col != 'transcript_id':
-            return False, (
-                f"First column must be named 'transcript_id', found: '{first_col}'. "
-                f"Please ensure the first column header is exactly 'transcript_id'."
-            )
-
-        # Check if second column is named 'gene_name'
-        second_col = df.columns[1]
-        if second_col != 'gene_name':
-            return False, (
-                f"Second column must be named 'gene_name', found: '{second_col}'. "
-                f"Please ensure the second column header is exactly 'gene_name'."
-            )
-
-        # Validate that remaining columns follow the expected naming convention
-        invalid_columns = []
-        for col in df.columns[2:]:  # Skip first two columns (transcript_id, gene_name)
-            parsed = parse_counts_column_name(col)
-            if parsed is None:
-                invalid_columns.append(col)
-
-        if invalid_columns:
-            example_invalid = invalid_columns[0]
-            return False, (
-                f"Invalid column name format: '{example_invalid}'. "
-                f"Columns must follow format: {{sample_id}}_{{tissue}}_{{count_type}}, "
-                f"where count_type is 'count', 'counts', 'cpm', or 'tpm'. "
-                f"Examples: 'ENCFF427JDY_HepG2_counts', 'Sample1_K562_tpm', 'Jurkat261013_Jurkat_cpm'"
-            )
-
-        return True, ""
-
-    except Exception as e:
-        return False, f"Error reading file: {str(e)}"
+    return True, ""
