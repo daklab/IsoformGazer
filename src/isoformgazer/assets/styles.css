@@ -777,6 +777,40 @@ html, body {
     justify-content: center;
 }
 
+/* Custom mode: data sources of the structure plot, shown while hovering its header */
+.top-panel-header:has(.structure-source-tooltip:not(:empty)) {
+    cursor: help;
+}
+
+.structure-source-tooltip {
+    display: none;
+    position: absolute;
+    top: calc(100% - 6px);
+    left: 50%;
+    transform: translateX(-50%);
+    z-index: 2000;
+    width: max-content;
+    max-width: min(90%, 720px);
+    padding: 10px 14px;
+    background: white;
+    color: #1C1C2C;
+    border: 2px solid #EDAE49;
+    border-radius: 8px;
+    box-shadow: 0 8px 24px rgba(90, 42, 145, 0.3);
+    font-size: 13px;
+    font-weight: 400;
+    line-height: 1.6;
+    letter-spacing: normal;
+    text-transform: none;
+    text-align: left;
+    white-space: pre-line;
+    pointer-events: none;
+}
+
+.top-panel-header:hover .structure-source-tooltip:not(:empty) {
+    display: block;
+}
+
 .panel-header::after {
     content: '';
     position: absolute;
@@ -2717,6 +2751,60 @@ div[data-value="tab-3"]:hover {
 
 .junction-header-container {
     margin-bottom: 10px;
+}
+
+/* Title of a color popup and its X on one line */
+.color-popup-title-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+}
+
+/* X in the upper right corner of the transcript / junction color popups: on the title's line,
+   pulled into the popup's padding so it sits in the corner */
+.color-popup-close-btn {
+    flex: 0 0 auto;
+    margin: -6px -6px 0 0;
+    width: 24px;
+    height: 24px;
+    padding: 0;
+    border: none;
+    border-radius: 50%;
+    background-color: transparent;
+    color: #622e9d;
+    font-size: 20px;
+    line-height: 1;
+    font-weight: 600;
+    cursor: pointer;
+    transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.color-popup-close-btn:hover {
+    background-color: #EDAE49;
+    color: #ffffff;
+}
+
+/* 'Clear Data' under each upload box in the user data modal */
+.upload-clear-btn {
+    padding: 4px 12px;
+    font-size: 11px;
+    font-weight: 600;
+    text-transform: uppercase;
+    letter-spacing: 0.4px;
+    color: #7a8288;
+    background-color: #ffffff;
+    border: 1px solid #c7ccd1;
+    border-radius: 4px;
+    cursor: pointer;
+    font-family: "Open Sans", sans-serif;
+    transition: all 0.2s ease;
+}
+
+.upload-clear-btn:hover {
+    color: #ffffff;
+    background-color: #b00020;
+    border-color: #b00020;
 }
 
 .junction-color-title {
