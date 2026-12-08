@@ -32,7 +32,7 @@ dependencies = [
     "line-profiler (>=5.0.0,<6.0.0)",
     "pypdf (==6.4.0)",
     "fonttools (==4.60.2)",
-    "werkzeug (==3.1.4)",
+    "werkzeug (>=3.1.6,<4.0.0)",  # IMPORTANT: 3.1.4 corrupts binary multipart uploads which breaks large user uploaded files
     "biopython (>=1.86,<2.0)",
     "kaleido (>=1.2.0,<2.0.0)",
     "dash-uploader (>=0.6.0,<0.7.0)",
