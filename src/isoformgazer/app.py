@@ -1,4 +1,5 @@
 import os
+import re
 import math
 import hashlib
 import struct
@@ -1272,6 +1273,33 @@ def _file_md5(path, block_size=8 * 1024 * 1024):
     return digest.hexdigest()
 
 
+# CUSTOM SECURITY PATCH FOR DASH-UPLOADER: 
+# dash-uploader (all releases up to 0.7.0a2) joins the request's 'upload_id', 'resumableFilename' and 
+# 'resumableIdentifier' into file paths without checking them, so a crafted request can write outside 
+# the upload folder. There is no fixed release. The handler below therefore validates all three itself 
+# and never hands a request to dash-uploader's own code.
+_SAFE_UPLOAD_ID_RE = re.compile(r'^[A-Za-z0-9_-]{1,128}$')
+
+
+def _safe_upload_filename(value):
+    """The file name if it is a plain name (no directory part, not '.' / '..'), else None."""
+    name = str(value or '')
+    if (not name or len(name) > 255 or name in ('.', '..') or '\x00' in name
+            or '/' in name or '\\' in name or name != os.path.basename(name)):
+        return None
+    return name
+
+
+def _safe_upload_dir(upload_id):
+    """The session's folder inside UPLOAD_FOLDER for a well-formed upload id, else None."""
+    upload_id = str(upload_id or '')
+    if not _SAFE_UPLOAD_ID_RE.match(upload_id):
+        return None
+    root = os.path.realpath(UPLOAD_FOLDER)
+    target = os.path.realpath(os.path.join(root, upload_id))
+    return target if target.startswith(root + os.sep) else None
+
+
 class InPlaceUploadHandler(getattr(du, 'HttpRequestHandler', object)):
     """
     Upload request handler that writes every chunk straight to its final position in the target file.
@@ -1288,6 +1316,11 @@ class InPlaceUploadHandler(getattr(du, 'HttpRequestHandler', object)):
     back to dash-uploader's own behaviour.
     """
 
+    def get(self):
+        # resumable.js probe to check existence of chunk. Chunk testing is switched off in the upload
+        # component. dash-uploader's own answer builds a path from unchecked request values.
+        return "Not found", 404
+
     def post(self):
         form = flask_request.values
         chunk = flask_request.files.get('file')
@@ -1296,17 +1329,18 @@ class InPlaceUploadHandler(getattr(du, 'HttpRequestHandler', object)):
             chunk_size = int(form.get('resumableChunkSize'))
             total_size = int(form.get('resumableTotalSize'))
             total_chunks = int(form.get('resumableTotalChunks'))
-            filename = os.path.basename(str(form.get('resumableFilename') or ''))
+            filename = _safe_upload_filename(form.get('resumableFilename'))
             identifier = str(form.get('resumableIdentifier') or '')
-            upload_id = os.path.basename(str(form.get('upload_id') or ''))
-            if (chunk is None or not filename or chunk_number < 1 or chunk_size < 1
+            target_dir = _safe_upload_dir(form.get('upload_id'))
+            if (chunk is None or not filename or target_dir is None or chunk_number < 1 or chunk_size < 1
                     or total_chunks < 1 or total_size < 1 or chunk_number > total_chunks):
                 raise ValueError('incomplete upload request')
         except (TypeError, ValueError):
-            return super().post()  # not the request layout we expect: let dash-uploader handle it
+            # Never fall back to dash-uploader's own handler: it does not validate these values
+            print("[USER DATA] upload request refused: missing or invalid parameters!", flush=True)
+            return "Invalid upload request", 400
 
         try:
-            target_dir = os.path.join(UPLOAD_FOLDER, upload_id) if upload_id else UPLOAD_FOLDER
             os.makedirs(target_dir, exist_ok=True)
             final_path = os.path.join(target_dir, filename)
             partial_path = final_path + '.uploading'
@@ -1423,13 +1457,12 @@ try:
 except Exception as e:
     print(f"Could not clean up old uploads: {e}")
 
-try:
-    if not hasattr(du, 'HttpRequestHandler'):
-        raise TypeError('this dash-uploader version has no HttpRequestHandler to extend')
-    du.configure_upload(app, UPLOAD_FOLDER, use_upload_id=True, http_request_handler=InPlaceUploadHandler)
-except TypeError as e:
-    print(f"Using dash-uploader's default upload handling ({e})")
-    du.configure_upload(app, UPLOAD_FOLDER, use_upload_id=True)
+# Only ever with the validating handler above as dash-uploader's default one is vulnerable (see above),
+# so a dash-uploader version this handler cannot plug into stops the app instead of running unprotected.
+if not hasattr(du, 'HttpRequestHandler'):
+    raise RuntimeError('this dash-uploader version has no HttpRequestHandler to extend; '
+                       'refusing to start with its unvalidated default upload handler')
+du.configure_upload(app, UPLOAD_FOLDER, use_upload_id=True, http_request_handler=InPlaceUploadHandler)
 
 # CSS for styling components with responsive design
 app.index_string = '''
