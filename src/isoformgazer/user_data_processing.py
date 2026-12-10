@@ -27,8 +27,8 @@ from typing import Callable, Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-from data_loading_utils import validate_counts_matrix_format
-from user_data_parsing import ExpressionMatrix, GTFIndex, UserDataError, quick_validate_gtf
+from src.isoformgazer.data_loading_utils import validate_counts_matrix_format
+from src.isoformgazer.user_data_parsing import ExpressionMatrix, GTFIndex, UserDataError, quick_validate_gtf
 
 __all__ = [
     'UserDataError', 'UserDataset', 'apply_table_query', 'validate_table_filter',
@@ -278,7 +278,7 @@ HASH_FUNCTION: Optional[Callable[[list, list], str]] = None
 def _get_hash_function() -> Callable[[list, list], str]:
     global HASH_FUNCTION
     if HASH_FUNCTION is None:
-        from isoform_utils import calculate_single_isoform_hash
+        from src.isoformgazer.isoform_utils import calculate_single_isoform_hash
         HASH_FUNCTION = calculate_single_isoform_hash
     return HASH_FUNCTION
 

@@ -1,7 +1,6 @@
 import os
 import re
 import hashlib
-import sqlite3
 import warnings
 import traceback
 import pandas as pd
@@ -13,8 +12,10 @@ import plotly.graph_objs as go
 import plotly.express as px
 from plotly.subplots import make_subplots
 from typing import List, Tuple
-from data_utils import apply_distance_preprocessing, extract_gtf_attr_val, get_matplotlib_colormap, get_table_prefix, get_plotly_colorscale
-from performance_utils import cached, memory_tracker, plot_optimizer
+from src.isoformgazer.data_utils import apply_distance_preprocessing, extract_gtf_attr_val, get_matplotlib_colormap, get_table_prefix, get_plotly_colorscale
+from src.isoformgazer.performance_utils import cached, memory_tracker, plot_optimizer
+from sqlalchemy import text
+from src.isoformgazer.db_config import get_db_config
 # suppresses "Mean of empty slice" warnings coming from numpy when computing nanmean on all-NaN arrays for isoform clustergram log(TPM) data display...
 warnings.filterwarnings('ignore', category=RuntimeWarning, message='Mean of empty slice')
 
@@ -260,12 +261,10 @@ def load_psl_data(psl_file_path: str) -> pd.DataFrame:
 
 def get_gene_id_for_gene_name(db_path: str, gene_name: str, species="Human") -> str:
     """Get gene_id for a given gene_name from the isoforms database"""
-    conn = sqlite3.connect(db_path)
+    db_config = get_db_config()
     table_prefix = get_table_prefix(species)
-    query = f"SELECT DISTINCT gene_id FROM {table_prefix}isoforms WHERE gene_name = ? LIMIT 1"
-    result = pd.read_sql_query(query, conn, params=[gene_name])
-    conn.close()
-
+    query = f'SELECT DISTINCT gene_id FROM "{table_prefix}isoforms" WHERE gene_name = :gene_name LIMIT 1'
+    result = db_config.execute_query(query, params={'gene_name': gene_name})
     if len(result) > 0:
         gene_id = result.iloc[0]['gene_id']
         # Remove version number from gene_id (e.g., ENSG00000100320.16 -> ENSG00000100320)
@@ -301,15 +300,12 @@ def prepare_gene_psl_data(psl_df: pd.DataFrame):
 def process_transcript_structure(db_path: str, gene_name: str, filtered_ids: list, species="Human") -> pd.DataFrame:
     """Transcript structure processing with caching and memory optimization for faster rendering!"""
     #with ProfilerContext(f"process_transcript_structure_{gene_name}"):
-    conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA cache_size = 10000")
-    conn.execute("PRAGMA temp_store = MEMORY")
+    db_config = get_db_config()
     table_prefix = get_table_prefix(species)
-    gene_query = f"SELECT DISTINCT gene_id FROM {table_prefix}isoforms WHERE gene_name = ? LIMIT 1"
-    gene_result = pd.read_sql_query(gene_query, conn, params=[gene_name])
+    gene_query = f'SELECT DISTINCT gene_id FROM \"{table_prefix}isoforms\" WHERE gene_name = :param LIMIT 1'
+    gene_result = db_config.execute_query(gene_query, params={'param': gene_name})
 
     if gene_result.empty:
-        conn.close()
         return pd.DataFrame()
 
     gene_id = gene_result.iloc[0]['gene_id'].split('.')[0]
@@ -318,40 +314,42 @@ def process_transcript_structure(db_path: str, gene_name: str, filtered_ids: lis
     if filtered_ids and len(filtered_ids) > 0:
         filtered_ids_int = [int(id) for id in filtered_ids if str(id).isdigit()]
         if filtered_ids_int:
-            placeholders = ','.join(['?'] * len(filtered_ids_int))
+            # Create named parameters for each ID
+            id_params = {f'id_{i}': id_val for i, id_val in enumerate(filtered_ids_int)}
+            placeholders = ','.join([f':id_{i}' for i in range(len(filtered_ids_int))])
             isoform_query = f"""
-            SELECT id FROM {table_prefix}isoforms
-            WHERE gene_id LIKE ? AND id IN ({placeholders})
+            SELECT id FROM "{table_prefix}isoforms"
+            WHERE gene_id LIKE :gene_pattern AND id IN ({placeholders})
             ORDER BY isoform_average_tpm DESC NULLS LAST
             """
-            params = [f"{gene_id}%"] + filtered_ids_int
+            params = {'gene_pattern': f"{gene_id}%", **id_params}
         else:
-            isoform_query = f"SELECT id FROM {table_prefix}isoforms WHERE gene_id LIKE ? ORDER BY isoform_average_tpm DESC NULLS LAST"
-            params = [f"{gene_id}%"]
+            isoform_query = f'SELECT id FROM \"{table_prefix}isoforms\" WHERE gene_id LIKE :gene_pattern ORDER BY isoform_average_tpm DESC NULLS LAST'
+            params = {'gene_pattern': f"{gene_id}%"}
     else:
-        isoform_query = f"SELECT id FROM {table_prefix}isoforms WHERE gene_id LIKE ? ORDER BY isoform_average_tpm DESC NULLS LAST"
-        params = [f"{gene_id}%"]
+        isoform_query = f'SELECT id FROM \"{table_prefix}isoforms\" WHERE gene_id LIKE :gene_pattern ORDER BY isoform_average_tpm DESC NULLS LAST'
+        params = {'gene_pattern': f"{gene_id}%"}
 
-    isoform_ids = pd.read_sql_query(isoform_query, conn, params=params)['id'].tolist()
+    isoform_ids = db_config.execute_query(isoform_query, params=params)
 
-    if not isoform_ids:
-        conn.close()
+    if isoform_ids.empty:
         return pd.DataFrame()
 
     #memory_tracker.measure(f"after_isoform_lookup_{gene_name}")
 
-    placeholders = ','.join(['?'] * len(isoform_ids))
+    # Create named parameters for each isoform ID
+    isoform_id_list = isoform_ids['id'].tolist() if isinstance(isoform_ids, pd.DataFrame) else list(isoform_ids)
+    psl_id_params = {f'psl_id_{i}': id_val for i, id_val in enumerate(isoform_id_list)}
+    psl_placeholders = ','.join([f':psl_id_{i}' for i in range(len(isoform_id_list))])
     psl_query = f"""
     SELECT
-        id, trans_id, gene_id, tName, strand,
-        tStart, tEnd, blockSizes, tStarts
-    FROM {table_prefix}psl_data
-    WHERE id IN ({placeholders})
-    ORDER BY tStart, id
+        id, trans_id, gene_id, "tName", strand,
+        "tStart", "tEnd", "blockSizes", "tStarts"
+    FROM "{table_prefix}psl_data"
+    WHERE id IN ({psl_placeholders})
+    ORDER BY "tStart", id
     """
-    gene_psl = pd.read_sql_query(psl_query, conn, params=isoform_ids)
-    conn.close()
-    
+    gene_psl = db_config.execute_query(psl_query, params=psl_id_params)
     #memory_tracker.measure(f"after_psl_query_{gene_name}")
     
     # Use much faster vectorized processing instead of pandas iterrows (super slow)
@@ -414,8 +412,7 @@ def process_transcript_structure(db_path: str, gene_name: str, filtered_ids: lis
 
 def load_expression_data(db_path: str, gene_name: str, data_type: str = 'tpm', species="Human") -> pd.DataFrame:
     """Load expression data from SQLite database with caching"""
-    conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA cache_size = 10000")
+    db_config = get_db_config()
 
     gene_id = get_gene_id_for_gene_name(db_path, gene_name, species)
     if not gene_id:
@@ -435,18 +432,20 @@ def load_expression_data(db_path: str, gene_name: str, data_type: str = 'tpm', s
         psl.trans_id,
         iso.gene_name,
         iso.isoform_average_tpm
-    FROM {table_name} exp
-    JOIN {table_prefix}psl_data psl ON exp.id = psl.id
-    JOIN {table_prefix}isoforms iso ON exp.id = iso.id
-    WHERE iso.gene_id LIKE ?
+    FROM "{table_name}" exp
+    JOIN "{table_prefix}psl_data" psl ON exp.id = psl.id
+    JOIN "{table_prefix}isoforms" iso ON exp.id = iso.id
+    WHERE iso.gene_id LIKE :gene_id_pattern
     ORDER BY iso.isoform_average_tpm ASC NULLS LAST, psl.trans_id
     """
 
     try:
-        df = pd.read_sql_query(query, conn, params=[f"{gene_id}%"])
-        df = df.drop(['index'], axis=1)
+        df = db_config.execute_query(query, params={'gene_id_pattern': f"{gene_id}%"})
+        # Drop 'index' column if it exists
+        if 'index' in df.columns:
+            df = df.drop(['index'], axis=1)
 
-        numeric_cols = [col for col in df.columns if col not in ['transcript', 'trans_id', 'gene', 'gene_name']]
+        numeric_cols = [col for col in df.columns if col not in ['id', 'transcript', 'trans_id', 'gene', 'gene_name']]
         for col in numeric_cols:
             df[col] = pd.to_numeric(df[col], errors='coerce')
 
@@ -462,9 +461,6 @@ def load_expression_data(db_path: str, gene_name: str, data_type: str = 'tpm', s
     except Exception as e:
         print(f"Error loading {data_type} data: {e}")
         return pd.DataFrame()
-
-    finally:
-        conn.close()
 
 
 def create_transcript_structure_plot(db_path: str,
@@ -489,10 +485,9 @@ def create_transcript_structure_plot(db_path: str,
         #memory_tracker.measure("plot_start")
 
     table_prefix = get_table_prefix(species)
-    conn = sqlite3.connect(db_path)
-    metadata_query = f"""SELECT gene_id, ORF_perplexity FROM {table_prefix}isoforms
-                        WHERE gene_name = ? LIMIT 1"""
-    metadata_result = pd.read_sql_query(metadata_query, conn, params=[gene_name])
+    db_config = get_db_config()
+    metadata_query = f'SELECT gene_id, "ORF_perplexity" FROM "{table_prefix}isoforms" WHERE gene_name = :param LIMIT 1'
+    metadata_result = db_config.execute_query(metadata_query, params={'param': gene_name})
 
     if not metadata_result.empty:
         gene_ensembl_id = metadata_result.iloc[0]['gene_id']
@@ -501,9 +496,6 @@ def create_transcript_structure_plot(db_path: str,
     else:
         gene_ensembl_id = "Unknown"
         orf_perplexity = "No data available"
-
-    conn.close()
-
     strand = transcript_data['strand'].iloc[0] if not transcript_data.empty else ""
 
     transcript_data_opt = plot_optimizer.preprocess_dataframe_for_plotting(transcript_data)
@@ -518,23 +510,24 @@ def create_transcript_structure_plot(db_path: str,
         transcript_summary['transcript_end'] - transcript_summary['transcript_start']
     )
 
-    conn = sqlite3.connect(db_path)
+    db_config = get_db_config()
     transcript_names = transcript_summary['trans_id'].tolist()
     if transcript_names:
-        placeholders = ','.join(['?'] * len(transcript_names))
+        # Create named parameters for each transcript name
+        trans_params = {f'trans_{i}': name for i, name in enumerate(transcript_names)}
+        placeholders = ','.join([f':trans_{i}' for i in range(len(transcript_names))])
         transcript_ids_query = f"""
-        SELECT DISTINCT transcript, id FROM {table_prefix}isoforms
+        SELECT DISTINCT transcript, id, isoform_average_tpm FROM "{table_prefix}isoforms"
         WHERE transcript IN ({placeholders})
         ORDER BY isoform_average_tpm DESC NULLS LAST
         """
-        ordered_ids_df = pd.read_sql_query(transcript_ids_query, conn, params=transcript_names)
+        ordered_ids_df = db_config.execute_query(transcript_ids_query, params=trans_params)
         # Map back to the PSL table IDs using transcript name
         ordered_transcript_ids = [int(transcript_summary[transcript_summary['trans_id'] == trans_name]['id'].iloc[0])
                                  for trans_name in ordered_ids_df['transcript']
                                  if trans_name in transcript_summary['trans_id'].values]
     else:
         ordered_transcript_ids = []
-    conn.close()
     # Reverse because transcripts are displayed from top to bottom
     ordered_transcript_ids = ordered_transcript_ids[::-1]
 
@@ -545,25 +538,21 @@ def create_transcript_structure_plot(db_path: str,
     transcript_summary['trans_order'] = range(1, len(transcript_summary) + 1)
 
     # Always fetch isoform_average_tpm to identify GENCODE-only transcripts
-    conn = sqlite3.connect(db_path)
+    db_config = get_db_config()
     try:
         gene_id_for_tpm = get_gene_id_for_gene_name(db_path, gene_name, species)
         if gene_id_for_tpm:
             tpm_query = f"""
             SELECT DISTINCT transcript, isoform_average_tpm
-            FROM {table_prefix}isoforms
-            WHERE gene_id LIKE ?
+            FROM "{table_prefix}isoforms"
+            WHERE gene_id LIKE :param
             """
-            tpm_df = pd.read_sql_query(tpm_query, conn, params=[f"{gene_id_for_tpm}%"])
+            tpm_df = db_config.execute_query(tpm_query, params={'param': f"{gene_id_for_tpm}%"})
             # Rename 'transcript' column to 'trans_id' to match transcript_summary
             tpm_df = tpm_df.rename(columns={'transcript': 'trans_id'})
             transcript_summary = transcript_summary.merge(tpm_df[['trans_id', 'isoform_average_tpm']], on='trans_id', how='left')
             # Fill NaN values with 0 for transcripts that don't exist in isoforms table (GENCODE/reference only datapoints)
             transcript_summary['isoform_average_tpm'] = transcript_summary['isoform_average_tpm'].fillna(0)
-    finally:
-        conn.close()
-
-    if color_by_abundance:
         if abundance_type == 'tissue' and tissue_name:
             tissue_tpm_dict = get_tissue_tpm_for_isoforms(db_path, gene_name, tissue_name, species)
             transcript_summary['abundance_tpm'] = transcript_summary['id'].map(tissue_tpm_dict).fillna(0)
@@ -578,6 +567,9 @@ def create_transcript_structure_plot(db_path: str,
                 print(f"WARNING: All abundance_tpm values are NaN for gene {gene_name}")
                 print(f"isoform_average_tpm values: {transcript_summary['isoform_average_tpm'].tolist()}")
                 print(f"transcript_summary IDs: {transcript_summary['id'].tolist()}")
+
+    except Exception:
+        pass
 
     # Calculate dynamic height if not provided or if using default slider value
     if height is None or height == 600:
@@ -1078,17 +1070,15 @@ def create_isoform_expression_clustergram(tpm_data: pd.DataFrame,
     tissue_cols = [col for col in expression_data.columns if col not in metadata_cols]
 
     if 'isoform_average_tpm' not in expression_data.columns and db_path:
-        conn = sqlite3.connect(db_path)
+        db_config = get_db_config()
         table_prefix = get_table_prefix(species)
         # Get gene_id for gene_name
         gene_id_for_tpm = get_gene_id_for_gene_name(db_path, gene_name, species)
         if gene_id_for_tpm:
-            isoform_tpm_query = f"SELECT id, isoform_average_tpm FROM {table_prefix}isoforms WHERE gene_id LIKE ?"
-            isoform_tpm = pd.read_sql_query(isoform_tpm_query, conn, params=[f"{gene_id_for_tpm}%"])
+            isoform_tpm_query = f'SELECT id, isoform_average_tpm FROM \"{table_prefix}isoforms\" WHERE gene_id LIKE :param'
+            isoform_tpm = db_config.execute_query(isoform_tpm_query, params={'param': f"{gene_id_for_tpm}%"})
         else:
             isoform_tpm = pd.DataFrame()
-        conn.close()
-
         if not isoform_tpm.empty:
             expression_data = expression_data.merge(isoform_tpm, on='id', how='left')
             tpm_data = tpm_data.merge(isoform_tpm, on='id', how='left')

@@ -20,10 +20,10 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objs as go
 
-from data_utils import apply_distance_preprocessing, get_plotly_colorscale
-from isoform_utils import create_empty_isoform_message
-from junction_utils import apply_colorscale_to_clustergram, create_empty_clustergram_message
-from user_data_processing import LONGREAD, SHORTREAD, UserDataset
+from src.isoformgazer.data_utils import apply_distance_preprocessing, get_plotly_colorscale
+from src.isoformgazer.isoform_utils import create_empty_isoform_message
+from src.isoformgazer.junction_utils import apply_colorscale_to_clustergram, create_empty_clustergram_message
+from src.isoformgazer.user_data_processing import LONGREAD, SHORTREAD, UserDataset
 
 INTRON_COLOR = '#85929E'
 JUNCTION_COLOR = '#85929E'
@@ -1084,7 +1084,7 @@ def create_user_data_clustergram(dataset: UserDataset,
     if 2 <= n_cols <= MAX_CLUSTERED_COLUMNS:
         try:
             try:
-                from _clustergram import Clustergram
+                from src.isoformgazer._clustergram import Clustergram
             except ImportError:
                 from isoformgazer._clustergram import Clustergram
 

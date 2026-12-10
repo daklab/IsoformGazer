@@ -299,23 +299,32 @@ class SimpleCache:
             'memory_mb': sum(self._estimate_size_mb(obj) for obj in self.cache.values())
         }
 
-cache = SimpleCache()
+try:
+    from src.isoformgazer.redis_cache import get_cache as get_redis_cache
+    from src.isoformgazer.redis_cache import cached as redis_cached
+    cache = get_redis_cache()
+    cached = redis_cached
+    print("Using Redis cache!")
 
-def cached(cache_timeout=300):
-    """Decorator to cache function results"""
-    def decorator(func):
-        @functools.wraps(func)
-        def wrapper(*args, **kwargs):
-            result, found = cache.get(func, args, kwargs)
-            if found:
+except Exception as e:
+    print(f"Redis cache unavailable ({e}), using in-memory SimpleCache...")
+    cache = SimpleCache()
+
+    def cached(cache_timeout=300):
+        """Decorator to cache function results (SimpleCache fallback)"""
+        def decorator(func):
+            @functools.wraps(func)
+            def wrapper(*args, **kwargs):
+                result, found = cache.get(func, args, kwargs)
+                if found:
+                    return result
+
+                result = func(*args, **kwargs)
+                cache.put(func, args, kwargs, result)
+
                 return result
-            
-            result = func(*args, **kwargs)
-            cache.put(func, args, kwargs, result)
-            
-            return result
-        return wrapper
-    return decorator
+            return wrapper
+        return decorator
 
 
 def profile_database_operations():
@@ -444,14 +453,14 @@ memory_tracker = MemoryTracker()
 @timing_decorator(threshold_seconds=0.5)
 def cached_transcript_structure_processing(db_path: str, gene_name: str, filtered_ids: list, species: str = "Human"):
     """Cached version of transcript structure processing"""
-    isoform_utils = importlib.import_module('isoform_utils')
+    isoform_utils = importlib.import_module('src.isoformgazer.isoform_utils')
     return isoform_utils.process_transcript_structure(db_path, gene_name, filtered_ids, species)
 
 
 @timing_decorator(threshold_seconds=0.5)
 def cached_atse_data_processing(gene_name: str, db_path: str, filtered_junction_ids=None):
     """Cached version of ATSE data processing"""
-    junction_utils = importlib.import_module('junction_utils')
+    junction_utils = importlib.import_module('src.isoformgazer.junction_utils')
     return junction_utils.process_gene_atse_data(gene_name, db_path, filtered_junction_ids)
 
 

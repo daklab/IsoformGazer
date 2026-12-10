@@ -25,7 +25,7 @@ from typing import Dict, List, Optional, Tuple
 import numpy as np
 import pandas as pd
 
-from data_loading_utils import (
+from src.isoformgazer.data_loading_utils import (
     JUNCTION_ID_COLUMN,
     PSI_TYPE,
     classify_counts_columns,

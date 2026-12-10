@@ -33,42 +33,52 @@ from colorama import Fore, Style, init
 import traceback
 import logging
 logging.getLogger('dash.dash').setLevel(logging.WARNING)
-from data_utils import (
+from src.isoformgazer.export_client import get_export_client
+from src.isoformgazer.db_config import initialize_database, get_db_config
+from src.isoformgazer.gene_cache_redis import get_cached_gene_list
+from src.isoformgazer.data_utils import (
     get_master_table_columns, parse_filter_query, query_master_table, get_gene_options,
     get_all_gene_options, create_custom_spinner, validate_filter_input,
     is_cache_valid, load_default_gene_cache, save_default_gene_cache,
     generate_default_gene_cache, get_default_gene_cache_path, extract_gtf_attr_val,
     get_table_prefix
 )
-from junction_utils import (
+from src.isoformgazer.junction_utils import (
     create_summary_clustergram, create_gene_clustergram,
     load_atse_data, process_gene_atse_data, create_empty_atse_message,
     create_junction_exon_visualization, create_empty_clustergram_message,
     filter_junctions_by_transcripts, filter_transcripts_by_junctions,
     get_gene_id_from_atse
 )
-from isoform_utils import (
+from src.isoformgazer.isoform_utils import (
     load_expression_data, process_transcript_structure, create_transcript_structure_plot,
     create_isoform_expression_clustergram, create_empty_isoform_message,
     calculate_unified_plot_height, calculate_clustergram_min_height, calculate_single_isoform_hash,
     calculate_dynamic_structure_plot_height, parse_gtf_and_calculate_hashes, generate_annotated_gtf,
     get_unique_tissues_for_gene, get_unique_organs_for_gene, get_gene_id_for_gene_name
 )
-from user_data_processing import (
+from src.isoformgazer.user_data_processing import (
     UserDataset, UserDataError, LONGREAD, SHORTREAD,
     apply_table_query, validate_table_filter, cross_filter_rows,
     cleanup_old_uploads, validate_uploaded_file, isoform_hash,
     start_preprocessing_job, get_preprocessing_job, remove_session_uploads
 )
-from user_data_parsing import set_cache_dir
+from src.isoformgazer.user_data_parsing import set_cache_dir
 from flask import request as flask_request
-from user_data_visualization import (
+from src.isoformgazer.user_data_visualization import (
     create_user_data_structure_plot, create_user_data_clustergram,
     user_structure_plot_height, user_clustergram_matrix, structure_height_slider, clustergram_default_height
 )
 
 RANDOM_SEED = 18
 np.random.seed(RANDOM_SEED)
+
+###################################################################
+# POSTGRESQL DATABASE SETUP
+###################################################################
+# All environment variables are loaded from .env file
+from dotenv import load_dotenv
+load_dotenv()
 
 ###################################################################
 # SQLLITE DATABASE SETUP
@@ -1079,7 +1089,7 @@ def create_loading_progress_figure():
     return fig
 
 ###################################################################
-# APPLICATION SETUP
+# APPLICATION AND DB CONNECTION SETUP
 ###################################################################
 # Parse command-line arguments for database setup
 import sys
@@ -1115,24 +1125,42 @@ def parse_database_args():
 # Parse arguments
 include_mouse_arg, include_conserved_junctions_arg, force_rebuild_arg = parse_database_args()
 
-# Setup database with parsed arguments
-db_path = setup_local_database(
-    include_mouse=include_mouse_arg,
-    include_conserved_junctions=include_conserved_junctions_arg,
-    force_rebuild=force_rebuild_arg
-)
 base_dir = os.path.dirname(os.path.abspath(__file__))
+db_type = os.getenv('DB_TYPE', 'sqlite').lower()
+
+if db_type == 'postgresql':
+    print(f"{Fore.CYAN}Initializing PostgreSQL database connection...{Style.RESET_ALL}")
+    initialize_database(use_postgresql=True)
+    db_config = get_db_config()
+    print(f"{Fore.GREEN}Connected to IsoformGazer database{Style.RESET_ALL}")
+    # db_path is None for PostgreSQL mode (we use db_config instead)
+    db_path = None
+
+else:
+    print(f"{Fore.CYAN}Using SQLite database for local development...{Style.RESET_ALL}")
+    db_path = setup_local_database(
+        include_mouse=include_mouse_arg,
+        include_conserved_junctions=include_conserved_junctions_arg,
+        force_rebuild=force_rebuild_arg
+    )
+    initialize_database(db_path=db_path, use_postgresql=False)
+    db_config = get_db_config()
+    print(f"{Fore.GREEN}Connected to SQLite database at {db_path}{Style.RESET_ALL}")
+
+app = dash.Dash(__name__, suppress_callback_exceptions=True)
+server = app.server
 
 # Cache for default gene AACS
 DEFAULT_GENE = 'AACS'
 default_gene_cache = None
 cache_loaded_from_disk = False
 
-if is_cache_valid(base_dir, db_path):
+# Note: Cache validation logic still uses db_path for SQLite compatibility
+if db_type == 'sqlite' and is_cache_valid(base_dir, db_path):
     default_gene_cache = load_default_gene_cache(base_dir)
     cache_loaded_from_disk = True
 
-if not default_gene_cache:
+if not default_gene_cache and db_path:
     default_gene_cache = generate_default_gene_cache(db_path, DEFAULT_GENE)
     if default_gene_cache:
         save_default_gene_cache(base_dir, db_path, default_gene_cache)
@@ -1486,6 +1514,33 @@ app.index_string = '''
     </body>
 </html>
 '''
+
+###################################################################
+# CACHE STATISTICS API ENDPOINT
+###################################################################
+@app.server.route('/api/cache-stats')
+def api_cache_stats():
+    """
+    API endpoint to check cache statistics.
+    Access: GET /api/cache-stats
+    Returns cache hit/miss stats and Redis connection status
+    """
+    try:
+        from src.isoformgazer.gene_cache_redis import get_cache_stats
+        stats = get_cache_stats()
+
+    except Exception as e:
+        stats = {
+            'error': str(e),
+            'backend': 'unknown',
+            'gene_list_cached': False,
+            'default_gene_cached': False
+        }
+
+    return Response(
+        json.dumps(stats, indent=2),
+        mimetype='application/json'
+    )
 
 ###################################################################
 # APPLICATION TITLE (ISOFORM GAZER)
@@ -1878,7 +1933,7 @@ app.layout = html.Div(className='app-layout', children=[
                         ]),
 
                         html.H3('ORF-Level Summary', className='summary-section-header'),
-                        html.Div(id='orf-level-summary', className='summary-block', children=[
+                        html.Div(id='ORF-level-summary', className='summary-block', children=[
                             html.P("Select a gene to view summary information", className='summary-placeholder')
                         ]),
 
@@ -4002,7 +4057,7 @@ def format_value(val, field_name=None):
 
 @app.callback(
     [dash.dependencies.Output('gene-level-summary', 'children'),
-     dash.dependencies.Output('orf-level-summary', 'children')],
+     dash.dependencies.Output('ORF-level-summary', 'children')],
     [dash.dependencies.Input('gene-search-dropdown', 'value'),
      dash.dependencies.Input('species-dropdown', 'value')],
     [dash.dependencies.State('custom-mode-store', 'data')]
@@ -4026,7 +4081,7 @@ def update_summary_blocks(selected_gene, species, custom_mode):
     try:
         # Get the first row data for the selected gene, since these columns have the same values for all rows
         table_prefix = get_table_prefix(species)
-        conn = sqlite3.connect(db_path)
+        db_config = get_db_config()
 
         # Mouse data doesn't have gene_protein_category column
         if species == "Mouse":
@@ -4038,11 +4093,11 @@ def update_summary_blocks(selected_gene, species, custom_mode):
                 ptc_perplexity,
                 gene_average_tpm,
                 gene_expressed_samples,
-                ORF_potential,
-                ORF_perplexity,
-                ORF_expressed_samples
+                "ORF_potential",
+                "ORF_perplexity",
+                "ORF_expressed_samples"
             FROM {table_prefix}isoforms
-            WHERE gene_name = ?
+            WHERE gene_name = :gene_name
             ORDER BY gene_potential IS NULL, gene_perplexity IS NULL
             LIMIT 1
             """
@@ -4056,19 +4111,21 @@ def update_summary_blocks(selected_gene, species, custom_mode):
                 ptc_perplexity,
                 gene_average_tpm,
                 gene_expressed_samples,
-                orf_potential,
-                orf_perplexity,
-                orf_expressed_samples
+                "ORF_potential",
+                "ORF_perplexity",
+                "ORF_expressed_samples"
             FROM {table_prefix}isoforms
-            WHERE gene_name = ?
+            WHERE gene_name = :gene_name
             ORDER BY gene_potential IS NULL, gene_perplexity IS NULL
             LIMIT 1
             """
 
-        cursor = conn.cursor()
-        cursor.execute(query, (selected_gene,))
-        row = cursor.fetchone()
-        conn.close()
+        result = db_config.execute_query(query, params={'gene_name': selected_gene})
+
+        if result.empty:
+            row = None
+        else:
+            row = tuple(result.iloc[0])
 
         if not row:
             return (
@@ -4079,12 +4136,12 @@ def update_summary_blocks(selected_gene, species, custom_mode):
         if species == "Mouse":
             (gene_potential, gene_perplexity, ptc_potential,
              ptc_perplexity, gene_average_tpm, gene_expressed_samples,
-             orf_potential, orf_perplexity, orf_expressed_samples) = row
+             ORF_potential, ORF_perplexity, ORF_expressed_samples) = row
             gene_protein_category = None
         else:
             (gene_protein_category, gene_potential, gene_perplexity, ptc_potential,
              ptc_perplexity, gene_average_tpm, gene_expressed_samples,
-             orf_potential, orf_perplexity, orf_expressed_samples) = row
+             ORF_potential, ORF_perplexity, ORF_expressed_samples) = row
 
         gene_summary = []
 
@@ -4124,22 +4181,22 @@ def update_summary_blocks(selected_gene, species, custom_mode):
             ])
         ])
 
-        orf_summary = [
+        ORF_summary = [
             html.Div(className='summary-item', children=[
                 html.Span('Number of detected ORFs:', className='summary-label'),
-                html.Span(format_value(orf_potential, 'orf_potential'), className='summary-value')
+                html.Span(format_value(ORF_potential, 'ORF_potential'), className='summary-value')
             ]),
             html.Div(className='summary-item', children=[
                 html.Span('ORF Perplexity:', className='summary-label'),
-                html.Span(format_value(orf_perplexity), className='summary-value')
+                html.Span(format_value(ORF_perplexity), className='summary-value')
             ]),
             html.Div(className='summary-item', children=[
                 html.Span('ORF Expressed Samples:', className='summary-label'),
-                html.Span(format_value(orf_expressed_samples, 'ORF_expressed_samples'), className='summary-value')
+                html.Span(format_value(ORF_expressed_samples, 'ORF_expressed_samples'), className='summary-value')
             ])
         ]
 
-        return gene_summary, orf_summary
+        return gene_summary, ORF_summary
 
     except Exception as e:
         print(f"Error updating summary blocks: {e}")
@@ -4960,11 +5017,11 @@ def update_atse_visualization(selected_gene, filtered_junction_ids, filtered_tra
     if filtered_transcript_ids and isinstance(filtered_transcript_ids, list) and len(filtered_transcript_ids) > 0 and selected_gene:
         try:
             # Get total transcript count for this gene
-            conn = sqlite3.connect(db_path)
+            db_config = get_db_config()
             table_prefix = '' if species == "Human" else 'mouse_'
-            count_query = f"SELECT COUNT(*) FROM {table_prefix}isoforms WHERE gene_name = ?"
-            total_count = conn.execute(count_query, [selected_gene]).fetchone()[0]
-            conn.close()
+            count_query = f'SELECT COUNT(*) FROM "{table_prefix}isoforms" WHERE gene_name = :gene_name'
+            result = db_config.execute_query(count_query, params={'gene_name': selected_gene})
+            total_count = result.iloc[0, 0]
 
             # Only apply filtering if filtered list is smaller than total (actual filtering is happening)
             if len(filtered_transcript_ids) < total_count:
@@ -5518,8 +5575,7 @@ def download_hash_results(download_clicks, stored_data):
         else:
             hash_results = stored_data
 
-        conn = sqlite3.connect(db_path)
-        cursor = conn.cursor()
+        db_config = get_db_config()
 
         # Results TSV format: gene_id, transcript_id, gencode_transcript_id, hash_id
         lines = ["gene_id\ttranscript_id\tgencode_transcript_id\thash_id"]
@@ -5534,19 +5590,18 @@ def download_hash_results(download_clicks, stored_data):
             # For novel transcripts (e.g., ENSG00000100320.24.novel10), there won't be a match, so we output 'N/A'.
             transcript_base = transcript_id.split('.')[0] if '.' in transcript_id else transcript_id
 
-            cursor.execute("""
+            gencode_query = """
                 SELECT DISTINCT transcript_id FROM gencode_gtf
-                WHERE transcript_id LIKE ?
+                WHERE transcript_id LIKE :transcript_id
                 ORDER BY transcript_id
                 LIMIT 1
-            """, (f"{transcript_base}.%",))
+            """
+            gencode_result = db_config.execute_query(gencode_query, params={'transcript_id': f"{transcript_base}.%"})
 
-            gencode_result = cursor.fetchone()
-            gencode_transcript_id = gencode_result[0] if gencode_result else "N/A"
+            gencode_transcript_id = gencode_result.iloc[0]['transcript_id'] if not gencode_result.empty else "N/A"
 
             lines.append(f"{gene_id}\t{transcript_id}\t{gencode_transcript_id}\t{hash_id}")
 
-        conn.close()
         download_content = "\n".join(lines)
 
         return dict(content=download_content, filename="isoform_hashes.tsv")
@@ -5741,18 +5796,18 @@ def download_junction_psi(n_clicks, full_data, selected_gene, species, custom_mo
             raise PreventUpdate
 
         junction_ids = table_df['junction_id'].unique().tolist()
-        conn = sqlite3.connect(db_path)
+        db_config = get_db_config()
         table_prefix = get_table_prefix(species)
 
-        placeholders = ','.join(['?'] * len(junction_ids))
+        placeholders = ','.join([f':jid_{i}' for i in range(len(junction_ids))])
         query = f"""
         SELECT junction_id, junction_id_index, cell_type, n_cells, psi, atse_count, junction_count
         FROM {table_prefix}junction_psis
         WHERE junction_id IN ({placeholders})
         ORDER BY junction_id, cell_type
         """
-        psi_data = pd.read_sql_query(query, conn, params=junction_ids)
-        conn.close()
+        params = {f'jid_{i}': junction_ids[i] for i in range(len(junction_ids))}
+        psi_data = db_config.execute_query(query, params=params)
 
         if psi_data.empty:
             raise PreventUpdate
@@ -5864,8 +5919,11 @@ def manage_download_status(n_clicks, n_intervals, width, height, selected_gene):
 )
 def export_plot(n_clicks, plot_selection, isoform_fig, junction_fig, width, height, unit, title_legend_font_size, axis_labels_font_size, selected_gene, filtered_ids, exon_color, color_by_abundance, structure_colorscale, abundance_type, tissue_name, organ_name, species, custom_mode, atse_fig, transcript_fig, hide_junctions):
     """Export selected plot with custom dimensions as SVG"""
-    if not n_clicks or not width or not height or not selected_gene:
-        raise PreventUpdate
+    print(f"EXPORT CALLBACK TRIGGERED")
+    print(f"n_clicks={n_clicks} (type={type(n_clicks)}), plot_selection={plot_selection}, width={width}, height={height}, selected_gene={selected_gene}")
+    if not width or not height or not selected_gene:
+        print(f"ERROR: Missing required parameters - width={width}, height={height}, selected_gene={selected_gene}")
+        return None, None, None
 
     try:
         if unit == 'in':
@@ -5928,13 +5986,23 @@ def export_plot(n_clicks, plot_selection, isoform_fig, junction_fig, width, heig
             fig.update_xaxes(tickfont={'size': axis_labels_font_size})
             fig.update_yaxes(tickfont={'size': axis_labels_font_size})
 
-        svg_bytes = fig.to_image(format='svg')
+        # export client call to generate image (supports remote service with fallback to local)
+        export_client = get_export_client()
+        print(f"Exporting {plot_selection} plot for {selected_gene}...")
+        svg_bytes = export_client.export_figure(fig, format='svg', width=int(width_px), height=int(height_px))
+
+        # TO DO: case where export fails: issue with how image bytes are being sent back to application VM?
+        if svg_bytes is None:
+            print("ERROR: Failed to export figure - export service returned None")
+            return None, None, None
+        print(f"Export successful! Received {len(svg_bytes)} bytes")
         svg_str = svg_bytes.decode('utf-8')
 
         download_data = dict(
             content=svg_str,
             filename=filename
         )
+        print(f"Returning download data: filename={filename}, content_length={len(svg_str)}")
 
         if plot_selection == 'structure':
             return download_data, None, None
@@ -5946,9 +6014,9 @@ def export_plot(n_clicks, plot_selection, isoform_fig, junction_fig, width, heig
             return None, None, download_data
 
     except Exception as e:
-        print(f"Error exporting plot: {e}")
+        print(f"ERROR: Exception during export: {e}")
         traceback.print_exc()
-        raise PreventUpdate
+        return None, None, None
 
 
 @app.callback(
@@ -7560,6 +7628,26 @@ def display_ascii_banner():
     print(banner)
 
 
+def warm_up_caches():
+    """
+    Warm up critical caches on application startup.
+    Preloads gene list and default gene data to Redis if available.
+    """
+    import logging
+    logger = logging.getLogger(__name__)
+
+    try:
+        if get_cached_gene_list() is None:
+            logger.info("Warming up gene list cache...")
+            genes = get_all_gene_options(db_path)
+            logger.info(f"Cached {len(genes)} genes to Redis")
+        else:
+            logger.info("Gene list already cached in Redis")
+
+    except Exception as e:
+        logger.warning(f"Cache warm-up skipped (will cache on first request): {e}")
+
+
 if __name__ == '__main__':
     database_exists = check_database_status()
     if not database_exists:
@@ -7568,5 +7656,6 @@ if __name__ == '__main__':
 
     display_ascii_banner()
 
-    app.run(debug=True, port=8050, use_reloader=False)
-    
+    warm_up_caches()
+
+    app.run(debug=False, port=8050, use_reloader=False)

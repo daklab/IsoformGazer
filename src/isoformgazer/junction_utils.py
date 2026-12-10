@@ -1,5 +1,4 @@
 import os
-import sqlite3
 import numpy as np
 import pandas as pd
 import seaborn as sns
@@ -11,13 +10,15 @@ from plotly.subplots import make_subplots
 import io
 import base64
 from matplotlib.patches import Patch
+from sqlalchemy import text
+from src.isoformgazer.db_config import get_db_config
 import dash_bio
 from dash import dcc
-from data_utils import apply_distance_preprocessing, get_matplotlib_colormap, get_table_prefix, get_plotly_colorscale
-from isoform_utils import (load_psl_data, get_gene_id_for_gene_name, abbreviate_transcript_name,
+from src.isoformgazer.data_utils import apply_distance_preprocessing, get_matplotlib_colormap, get_table_prefix, get_plotly_colorscale
+from src.isoformgazer.isoform_utils import (load_psl_data, get_gene_id_for_gene_name, abbreviate_transcript_name,
                            calculate_dynamic_structure_plot_height, calculate_clustergram_min_height,
                            get_tissue_tpm_for_isoforms, get_organ_tpm_for_isoforms, get_organ_colors)
-from isoformgazer.performance_utils import cached, cached_transcript_structure_processing, plot_optimizer
+from src.isoformgazer.performance_utils import cached, cached_transcript_structure_processing, plot_optimizer
 
 ###################################################################
 # MARGIN PRESETS FOR FIGURES
@@ -223,19 +224,18 @@ def get_unique_organs_from_junctions(db_path: str, species: str = 'Human') -> tu
     Returns:
         Tuple of (unique_organs, unique_colors) - lists of unique organ names and their colors
     """
-    conn = sqlite3.connect(db_path)
+    db_config = get_db_config()
     table_prefix = get_table_prefix(species)
 
     # Query to get unique cell types from junction_psis table
     query = f"""
     SELECT DISTINCT cell_type
-    FROM {table_prefix}junction_psis
+    FROM "{table_prefix}junction_psis"
     WHERE cell_type IS NOT NULL
     ORDER BY cell_type
     """
 
-    result = pd.read_sql_query(query, conn)
-    conn.close()
+    result = db_config.execute_query(query)
 
     if result.empty:
         return [], []
@@ -267,20 +267,19 @@ def get_unique_organs_from_junctions(db_path: str, species: str = 'Human') -> tu
 ###################################################################
 def create_summary_clustergram(db_path, height=600, colorscale='Viridis', show_tables='show', show_celltype_labels=False, distance_metric='euclidean', linkage_method='complete', show_gridlines=False, species="Human"):
     """Create summary-level clustergram across all cell types and top junctions"""
-    conn = sqlite3.connect(db_path)
+    db_config = get_db_config()
     table_prefix = get_table_prefix(species)
     # Query junction_psis table for PSI values per junction-cell_type
     query = f"""
     SELECT cell_type, junction_id, AVG(psi) as avg_psi, COUNT(*) as n_observations
-    FROM {table_prefix}junction_psis
+    FROM "{table_prefix}junction_psis"
     WHERE psi IS NOT NULL
     GROUP BY cell_type, junction_id
     HAVING n_observations >= 5
     ORDER BY n_observations DESC
     LIMIT 2000
     """
-    df = pd.read_sql_query(query, conn)
-    conn.close()
+    df = db_config.execute_query(query)
     
     if len(df) == 0:
         return create_empty_clustergram_message("No junction data available for summary view")
@@ -514,12 +513,11 @@ def create_single_junction_heatmap(gene_vals, gene_name, height, colorscale):
 
 def create_gene_clustergram(db_path, gene_name, height=600, colorscale='Viridis', show_tables='show', filtered_junction_ids=None, show_celltype_labels=False, distance_metric='euclidean', linkage_method='complete', show_gridlines=False, species="Human"):
     """Create ATSE-level clustergram with junctions ordered by average PSI (descending)"""
-    conn = sqlite3.connect(db_path)
+    db_config = get_db_config()
     table_prefix = get_table_prefix(species)
     # Get gene_id for gene_name
     gene_id = get_gene_id_from_atse(db_path, gene_name, species)
     if not gene_id:
-        conn.close()
         return create_empty_clustergram_message(f"{gene_name} is not present in the short-read data.")
 
     # Join junctions master table with junction_psis table to get PSI values per cell type
@@ -527,39 +525,37 @@ def create_gene_clustergram(db_path, gene_name, height=600, colorscale='Viridis'
     SELECT jp.cell_type, jp.junction_id, jp.psi, jp.n_cells,
            jp.atse_count, jp.junction_count,
            j.event_id, j.gene_name, j.junction_average_psi
-    FROM {table_prefix}junction_psis jp
-    JOIN {table_prefix}junctions j ON jp.junction_id = j.junction_id
-    WHERE j.gene_id LIKE ? AND jp.psi IS NOT NULL
+    FROM "{table_prefix}junction_psis" jp
+    JOIN "{table_prefix}junctions" j ON jp.junction_id = j.junction_id
+    WHERE j.gene_id LIKE :gene_id_pattern AND jp.psi IS NOT NULL
     """
     if filtered_junction_ids:
         filtered_ids_str = [str(jid) for jid in filtered_junction_ids]
-        placeholders = ','.join(['?'] * len(filtered_ids_str))
+        placeholders = ','.join([f':id_{i}' for i in range(len(filtered_ids_str))])
         query += f" AND jp.junction_id IN ({placeholders})"
-        params = [f"{gene_id}%"] + filtered_ids_str
+        params = {"gene_id_pattern": f"{gene_id}%"}
+        params.update({f'id_{i}': filtered_ids_str[i] for i in range(len(filtered_ids_str))})
     else:
-        params = [f"{gene_id}%"]
+        params = {"gene_id_pattern": f"{gene_id}%"}
 
     query += " ORDER BY j.junction_average_psi DESC NULLS LAST, jp.junction_id"
-    gene_vals = pd.read_sql_query(query, conn, params=params)
+    gene_vals = db_config.execute_query(query, params=params)
 
     # Check if there are ANY junctions (including GENCODE) when no expression data found
     if len(gene_vals) == 0:
         # Check if gene has GENCODE junctions (with null PSI value)
         gencode_check_query = f"""
         SELECT COUNT(*) as count
-        FROM {table_prefix}junctions
-        WHERE gene_id LIKE ? AND junction_average_psi IS NULL
+        FROM "{table_prefix}junctions"
+        WHERE gene_id LIKE :gene_id_pattern AND junction_average_psi IS NULL
         """
-        gencode_result = pd.read_sql_query(gencode_check_query, conn, params=[f"{gene_id}%"])
-        conn.close()
+        gencode_result = db_config.execute_query(gencode_check_query, params={"gene_id_pattern": f"{gene_id}%"})
 
         has_gencode_junctions = gencode_result.iloc[0]['count'] > 0
         if has_gencode_junctions:
             return create_empty_clustergram_message(f"No junction usage data found for gene {gene_name} in the short-read data.")
         else:
             return create_empty_clustergram_message(f"No junction data found for gene {gene_name}.")
-
-    conn.close()
 
     ordered_junction_ids = gene_vals['junction_id'].drop_duplicates().tolist()
     # note: have to again reverse the order same as for transcripts because Dash Bio clustergrams display the first row at the bottom...
@@ -855,11 +851,10 @@ def load_atse_data(atse_file_path: str) -> pd.DataFrame:
 
 def get_gene_id_from_atse(db_path: str, gene_name: str, species="Human") -> str:
     """Get gene_id for a given gene_name from the database"""
-    conn = sqlite3.connect(db_path)
+    db_config = get_db_config()
     table_prefix = get_table_prefix(species)
-    query = f"SELECT DISTINCT gene_id FROM {table_prefix}junctions WHERE gene_name = ? LIMIT 1"
-    result = pd.read_sql_query(query, conn, params=[gene_name])
-    conn.close()
+    query = f'SELECT DISTINCT gene_id FROM "{table_prefix}junctions" WHERE gene_name = :gene_name LIMIT 1'
+    result = db_config.execute_query(query, params={"gene_name": gene_name})
 
     if len(result) > 0:
         # Remove version number
@@ -875,18 +870,18 @@ def filter_junctions_by_transcripts(db_path: str, gene_name: str, filtered_trans
     if not filtered_transcript_ids:
         return []
 
-    conn = sqlite3.connect(db_path)
+    db_config = get_db_config()
     table_prefix = get_table_prefix(species)
-    transcript_id_placeholders = ','.join(['?'] * len(filtered_transcript_ids))
+    transcript_id_placeholders = ','.join([f':tid_{i}' for i in range(len(filtered_transcript_ids))])
     transcript_query = f"""
     SELECT DISTINCT transcript
-    FROM {table_prefix}isoforms
+    FROM "{table_prefix}isoforms"
     WHERE id IN ({transcript_id_placeholders})
     """
-    transcript_result = pd.read_sql_query(transcript_query, conn, params=filtered_transcript_ids)
+    params = {f'tid_{i}': filtered_transcript_ids[i] for i in range(len(filtered_transcript_ids))}
+    transcript_result = db_config.execute_query(transcript_query, params=params)
 
     if transcript_result.empty:
-        conn.close()
         return []
 
     # Strip version numbers from transcript names for matching (for PSL mapping, matched_transcript_ids doesn't have versions)
@@ -900,12 +895,11 @@ def filter_junctions_by_transcripts(db_path: str, gene_name: str, filtered_trans
     # Query junctions table for junctions that have these transcripts in matched_transcript_ids
     junction_query = f"""
     SELECT DISTINCT junction_id, matched_transcript_ids
-    FROM {table_prefix}junctions
-    WHERE gene_name = ?
+    FROM "{table_prefix}junctions"
+    WHERE gene_name = :gene_name
     AND matched_transcript_ids IS NOT NULL
     """
-    junction_result = pd.read_sql_query(junction_query, conn, params=[gene_name])
-    conn.close()
+    junction_result = db_config.execute_query(junction_query, params={"gene_name": gene_name})
 
     if junction_result.empty:
         return []
@@ -926,7 +920,7 @@ def filter_junctions_by_transcripts(db_path: str, gene_name: str, filtered_trans
     return matching_junction_ids
 
 
-def _get_transcripts_from_gencode(conn, junction_id, gene_name, table_prefix, coord_tolerance=5):
+def _get_transcripts_from_gencode(junction_id, gene_name, table_prefix, coord_tolerance=5):
     """
     Helper to get transcripts from GENCODE GTF data when matched_transcript_ids is empty.
     Parses junction coordinates and finds matching transcripts in gencode_gtf table.
@@ -949,12 +943,13 @@ def _get_transcripts_from_gencode(conn, junction_id, gene_name, table_prefix, co
 
     gencode_table = f"{table_prefix}gencode_gtf" if table_prefix else "gencode_gtf"
     gencode_query = (
-        f"SELECT transcript_id, chromosome, exon_start, exon_end, strand "
-        f"FROM {gencode_table} WHERE gene_name = ? ORDER BY transcript_id, exon_start"
+        f'SELECT transcript_id, chromosome, exon_start, exon_end, strand '
+        f'FROM "{gencode_table}" WHERE gene_name = :gene_name ORDER BY transcript_id, exon_start'
     )
 
     try:
-        gencode_data = pd.read_sql_query(gencode_query, conn, params=[gene_name])
+        db_config = get_db_config()
+        gencode_data = db_config.execute_query(gencode_query, params={"gene_name": gene_name})
     except:
         return set()
 
@@ -989,21 +984,21 @@ def filter_transcripts_by_junctions(db_path: str, filtered_junction_ids: list, s
     if not filtered_junction_ids:
         return []
 
-    conn = sqlite3.connect(db_path)
+    db_config = get_db_config()
     table_prefix = get_table_prefix(species)
-    junction_id_placeholders = ','.join(['?'] * len(filtered_junction_ids))
+    junction_id_placeholders = ','.join([f':jid_{i}' for i in range(len(filtered_junction_ids))])
 
     # First, get the gene name from the junctions
     gene_query = f"""
     SELECT DISTINCT gene_name
-    FROM {table_prefix}junctions
+    FROM "{table_prefix}junctions"
     WHERE junction_id IN ({junction_id_placeholders})
     LIMIT 1
     """
-    gene_result = pd.read_sql_query(gene_query, conn, params=filtered_junction_ids)
+    params = {f'jid_{i}': filtered_junction_ids[i] for i in range(len(filtered_junction_ids))}
+    gene_result = db_config.execute_query(gene_query, params=params)
 
     if gene_result.empty:
-        conn.close()
         return []
 
     gene_name = gene_result.iloc[0]['gene_name']
@@ -1011,29 +1006,28 @@ def filter_transcripts_by_junctions(db_path: str, filtered_junction_ids: list, s
     # Get all expressed transcripts for this gene (exclude GENCODE-only transcripts with NULL TPM)
     expressed_query = f"""
     SELECT DISTINCT transcript
-    FROM {table_prefix}isoforms
-    WHERE gene_name = ? AND isoform_average_tpm IS NOT NULL
+    FROM "{table_prefix}isoforms"
+    WHERE gene_name = :gene_name AND isoform_average_tpm IS NOT NULL
     """
-    expressed_result = pd.read_sql_query(expressed_query, conn, params=[gene_name])
+    expressed_result = db_config.execute_query(expressed_query, params={"gene_name": gene_name})
     expressed_transcripts = set()
     for _, row in expressed_result.iterrows():
         transcript_no_version = row['transcript'].split('.')[0] if '.' in row['transcript'] else row['transcript']
         expressed_transcripts.add(transcript_no_version)
 
     if not expressed_transcripts:
-        conn.close()
         return []
 
     # Query junctions table to get matched_transcript_ids for each junction
     junction_query = f"""
     SELECT junction_id, matched_transcript_ids
-    FROM {table_prefix}junctions
+    FROM "{table_prefix}junctions"
     WHERE junction_id IN ({junction_id_placeholders})
     """
-    junction_result = pd.read_sql_query(junction_query, conn, params=filtered_junction_ids)
+    params = {f'jid_{i}': filtered_junction_ids[i] for i in range(len(filtered_junction_ids))}
+    junction_result = db_config.execute_query(junction_query, params=params)
 
     if junction_result.empty:
-        conn.close()
         return []
 
     # Build a set of transcripts for EACH junction (for intersection)
@@ -1045,7 +1039,6 @@ def filter_transcripts_by_junctions(db_path: str, filtered_junction_ids: list, s
 
         if row.empty:
             # Junction not found - intersection will be empty
-            conn.close()
             return []
 
         transcript_ids_str = str(row.iloc[0]['matched_transcript_ids'])
@@ -1065,20 +1058,18 @@ def filter_transcripts_by_junctions(db_path: str, filtered_junction_ids: list, s
 
         # If no transcripts found in matched_transcript_ids, try GENCODE fallback
         if not transcript_set:
-            gencode_set = _get_transcripts_from_gencode(conn, junction_id, gene_name, table_prefix)
+            gencode_set = _get_transcripts_from_gencode(junction_id, gene_name, table_prefix)
             # Filter to expressed transcripts only
             transcript_set = gencode_set & expressed_transcripts
 
         if not transcript_set:
             # Junction has no expressed transcripts - intersection will be empty
-            conn.close()
             return []
 
         junction_transcript_sets.append(transcript_set)
 
     # Compute INTERSECTION of all transcript sets
     if not junction_transcript_sets:
-        conn.close()
         return []
 
     common_transcripts = junction_transcript_sets[0]
@@ -1086,21 +1077,20 @@ def filter_transcripts_by_junctions(db_path: str, filtered_junction_ids: list, s
         common_transcripts = common_transcripts & transcript_set
 
     if not common_transcripts:
-        conn.close()
         return []
 
     # Get all isoforms for this gene, then filter by matching transcript names (without version)
     # First, get all isoforms from the junctions we queried
     gene_query = f"""
     SELECT DISTINCT gene_name
-    FROM {table_prefix}junctions
+    FROM "{table_prefix}junctions"
     WHERE junction_id IN ({junction_id_placeholders})
     LIMIT 1
     """
-    gene_result = pd.read_sql_query(gene_query, conn, params=filtered_junction_ids)
+    params = {f'jid_{i}': filtered_junction_ids[i] for i in range(len(filtered_junction_ids))}
+    gene_result = db_config.execute_query(gene_query, params=params)
 
     if gene_result.empty:
-        conn.close()
         return []
 
     gene_name = gene_result.iloc[0]['gene_name']
@@ -1108,11 +1098,10 @@ def filter_transcripts_by_junctions(db_path: str, filtered_junction_ids: list, s
     # Get all isoforms for this gene
     isoforms_query = f"""
     SELECT DISTINCT id, transcript
-    FROM {table_prefix}isoforms
-    WHERE gene_name = ?
+    FROM "{table_prefix}isoforms"
+    WHERE gene_name = :gene_name
     """
-    isoforms_result = pd.read_sql_query(isoforms_query, conn, params=[gene_name])
-    conn.close()
+    isoforms_result = db_config.execute_query(isoforms_query, params={"gene_name": gene_name})
 
     if isoforms_result.empty:
         return []
@@ -1135,17 +1124,14 @@ def process_gene_atse_data(gene_name: str, db_path: str, filtered_junction_ids=N
     """Process ATSE data for a specific gene with caching and performance optimization"""
     #with ProfilerContext(f"process_atse_data_{gene_name}"):
     gene_id_with_version = None
-    conn = sqlite3.connect(db_path)
-    conn.execute("PRAGMA cache_size = 10000")
-    conn.execute("PRAGMA temp_store = MEMORY")
+    db_config = get_db_config()
 
     table_prefix = get_table_prefix(species)
     # Get gene_id from db
-    gene_id_query = f"SELECT DISTINCT gene_id FROM {table_prefix}junctions WHERE gene_name = ? LIMIT 1"
-    gene_result = pd.read_sql_query(gene_id_query, conn, params=[gene_name])
+    gene_id_query = f'SELECT DISTINCT gene_id FROM "{table_prefix}junctions" WHERE gene_name = :gene_name LIMIT 1'
+    gene_result = db_config.execute_query(gene_id_query, params={"gene_name": gene_name})
 
     if gene_result.empty:
-        conn.close()
         return {'error': f"No gene_id found for {gene_name}"}
 
     gene_id_with_version = gene_result.iloc[0]['gene_id']
@@ -1154,15 +1140,15 @@ def process_gene_atse_data(gene_name: str, db_path: str, filtered_junction_ids=N
 
     atse_query = f"""
     SELECT event_id, gene_id, gene_name, event_strand, chromosome,
-            start, end, junction_id, transcripts, perfect_match_3_prime,
+            "start", "end", junction_id, transcripts, perfect_match_3_prime,
             perfect_match_5_prime, both_ends_transcripts,
             only_5_prime_transcripts, only_3_prime_transcripts,
             atse_start, atse_end, event_type
-    FROM {table_prefix}atse_data
-    WHERE (gene_id_clean = ? OR gene_name = ?)
-    ORDER BY start, end
+    FROM "{table_prefix}atse_data"
+    WHERE (gene_id_clean = :gene_id_pattern OR gene_name = :gene_name)
+    ORDER BY "start", "end"
     """
-    gene_atse = pd.read_sql_query(atse_query, conn, params=[gene_id_base, gene_name])
+    gene_atse = db_config.execute_query(atse_query, params={"gene_id_pattern": gene_id_base, "gene_name": gene_name})
     #memory_tracker.measure(f"after_atse_query_{gene_name}")
 
     # Get strand and chromosome info from ATSE data if available, otherwise from junctions
@@ -1173,11 +1159,11 @@ def process_gene_atse_data(gene_name: str, db_path: str, filtered_junction_ids=N
     else:
         # No ATSE data - try to get strand/chromosome from junction_id in junctions table
         junction_info_query = f"""
-        SELECT junction_id FROM {table_prefix}junctions
-        WHERE gene_id LIKE ?
+        SELECT junction_id FROM "{table_prefix}junctions"
+        WHERE gene_id LIKE :gene_id_pattern
         LIMIT 1
         """
-        junction_info_df = pd.read_sql_query(junction_info_query, conn, params=[f"{gene_id_base}%"])
+        junction_info_df = db_config.execute_query(junction_info_query, params={"gene_id_pattern": f"{gene_id_base}%"})
 
         if not junction_info_df.empty:
             # Parse junction_id format: chr10_100042573_100048758_-
@@ -1190,10 +1176,7 @@ def process_gene_atse_data(gene_name: str, db_path: str, filtered_junction_ids=N
                 chromosome = 'chr1'
                 strand = '+'
         else:
-            conn.close()
             return {'error': f"No junction or ATSE data found for gene {gene_name}"}
-
-    conn.close()
     
     junctions = []
     transcripts_set = set()
@@ -1288,13 +1271,13 @@ def process_gene_atse_data(gene_name: str, db_path: str, filtered_junction_ids=N
             unique_junctions.append(j)
 
     # Query junctions table to add GENCODE junctions that aren't in ATSE data
-    conn = sqlite3.connect(db_path)
+    db_config = get_db_config()
     junctions_table_query = f"""
     SELECT DISTINCT junction_id, matched_transcript_ids, event_id
-    FROM {table_prefix}junctions
-    WHERE gene_id LIKE ?
+    FROM "{table_prefix}junctions"
+    WHERE gene_id LIKE :gene_id_pattern
     """
-    junctions_table_df = pd.read_sql_query(junctions_table_query, conn, params=[f"{gene_id_base}%"])
+    junctions_table_df = db_config.execute_query(junctions_table_query, params={"gene_id_pattern": f"{gene_id_base}%"})
     for _, row in junctions_table_df.iterrows():
         junction_id = row['junction_id']
         if pd.notna(junction_id) and '_' in junction_id:
@@ -1338,11 +1321,10 @@ def process_gene_atse_data(gene_name: str, db_path: str, filtered_junction_ids=N
 
     junction_psi_query = f"""
     SELECT DISTINCT junction_id, junction_average_psi
-    FROM {table_prefix}junctions
-    WHERE gene_id LIKE ?
+    FROM "{table_prefix}junctions"
+    WHERE gene_id LIKE :gene_id_pattern
     """
-    junction_psi_df = pd.read_sql_query(junction_psi_query, conn, params=[f"{gene_id_base}%"])
-    conn.close()
+    junction_psi_df = db_config.execute_query(junction_psi_query, params={"gene_id_pattern": f"{gene_id_base}%"})
 
     # Create a mapping of junction coordinates to average PSI
     junction_psi_map = {}
@@ -1502,7 +1484,7 @@ def create_junction_exon_visualization(gene_data: dict,
 
     if not transcript_data.empty:
         transcript_data_opt = plot_optimizer.preprocess_dataframe_for_plotting(transcript_data)
-        conn = sqlite3.connect(db_path)
+        db_config = get_db_config()
         gene_id_with_version = gene_data.get('gene_id', '')
         gene_id_base = gene_id_with_version.split('.')[0] if gene_id_with_version else ''
         transcript_summary = transcript_data_opt.groupby('id', as_index=False).agg({
@@ -1515,20 +1497,20 @@ def create_junction_exon_visualization(gene_data: dict,
         # Query order using transcript names
         transcript_names = transcript_summary['trans_id'].tolist()
         if transcript_names:
-            placeholders = ','.join(['?'] * len(transcript_names))
+            placeholders = ','.join([f':tname_{i}' for i in range(len(transcript_names))])
             transcript_ids_query = f"""
-            SELECT DISTINCT transcript, id FROM {table_prefix}isoforms
+            SELECT DISTINCT transcript, id, isoform_average_tpm FROM "{table_prefix}isoforms"
             WHERE transcript IN ({placeholders})
             ORDER BY isoform_average_tpm DESC NULLS LAST
             """
-            ordered_ids_df = pd.read_sql_query(transcript_ids_query, conn, params=transcript_names)
+            params = {f'tname_{i}': transcript_names[i] for i in range(len(transcript_names))}
+            ordered_ids_df = db_config.execute_query(transcript_ids_query, params=params)
             # Map back to the PSL table IDs using transcript name
             ordered_transcript_ids = [int(transcript_summary[transcript_summary['trans_id'] == trans_name]['id'].iloc[0])
                                      for trans_name in ordered_ids_df['transcript']
                                      if trans_name in transcript_summary['trans_id'].values]
         else:
             ordered_transcript_ids = []
-        conn.close()
         # Reverse because transcripts are displayed from top to bottom
         ordered_transcript_ids = ordered_transcript_ids[::-1]
 
@@ -1540,23 +1522,24 @@ def create_junction_exon_visualization(gene_data: dict,
 
         # Always fetch isoform_average_tpm to identify GENCODE-only transcripts
         if gene_id_base:
-            conn = sqlite3.connect(db_path)
+            db_config = get_db_config()
             try:
                 tpm_query = f"""
                 SELECT DISTINCT transcript, isoform_average_tpm, id
-                FROM {table_prefix}isoforms
-                WHERE gene_id LIKE ?
+                FROM "{table_prefix}isoforms"
+                WHERE gene_id LIKE :gene_id_pattern
                 """
-                tpm_df = pd.read_sql_query(tpm_query, conn, params=[f"{gene_id_base}%"])
+                tpm_df = db_config.execute_query(tpm_query, params={"gene_id_pattern": f"{gene_id_base}%"})
                 # Rename 'transcript' column to 'trans_id' to match transcript_summary
                 tpm_df = tpm_df.rename(columns={'transcript': 'trans_id'})
                 # Merge by transcript name: transcripts not in isoforms table will have NaN isoform_average_tpm
                 transcript_summary = transcript_summary.merge(tpm_df[['trans_id', 'isoform_average_tpm']], on='trans_id', how='left')
                 # Fill NaN values with 0 for transcripts that don't exist in isoforms table (GENCODE/reference only)
                 transcript_summary['isoform_average_tpm'] = transcript_summary['isoform_average_tpm'].fillna(0)
-            finally:
-                conn.close()
-        
+            except Exception:
+                # If TPM query fails, continue without isoform_average_tpm data
+                pass
+
         # Calculate dynamic height if not provided or if using default slider value
         if height is None or height == 600:
             num_transcripts = len(transcript_summary)
@@ -1742,7 +1725,7 @@ def create_junction_exon_visualization(gene_data: dict,
 
     junction_psi_data = {}
     if junctions and color_junctions_by_psi:
-        conn = sqlite3.connect(db_path)
+        db_config = get_db_config()
         try:
             # Get gene_id from gene_data
             gene_id_with_version_for_psi = gene_data.get('gene_id', '')
@@ -1751,10 +1734,10 @@ def create_junction_exon_visualization(gene_data: dict,
             if gene_id_base_for_psi:
                 psi_query = f"""
                 SELECT DISTINCT junction_id, junction_average_psi
-                FROM {table_prefix}junctions
-                WHERE gene_id LIKE ?
+                FROM "{table_prefix}junctions"
+                WHERE gene_id LIKE :gene_id_pattern
                 """
-                psi_df = pd.read_sql_query(psi_query, conn, params=[f"{gene_id_base_for_psi}%"])
+                psi_df = db_config.execute_query(psi_query, params={"gene_id_pattern": f"{gene_id_base_for_psi}%"})
             else:
                 psi_df = pd.DataFrame()
             # Create a mapping of (start, end) -> junction_average_psi
@@ -1773,10 +1756,11 @@ def create_junction_exon_visualization(gene_data: dict,
                             junction_psi_data[(start, end)] = psi
                         except (ValueError, IndexError):
                             pass
-        finally:
-            conn.close()
+        except Exception:
+            # If PSI query fails, continue without PSI coloring
+            pass
 
-        # Calculate PSI min/max for normalization, filtering out nan 
+        # Calculate PSI min/max for normalization, filtering out nan
         psi_values = [v for v in junction_psi_data.values() if v is not None and pd.notna(v)]
         if psi_values:
             psi_min = min(psi_values)
@@ -1789,13 +1773,13 @@ def create_junction_exon_visualization(gene_data: dict,
     # Query conserved junctions data for cross-species mapping
     conserved_junctions_data = {}
     if junctions:
-        conn = sqlite3.connect(db_path)
+        db_config = get_db_config()
         try:
             conserved_query = """
             SELECT mouse_junction_id, human_junction_id, sequence_similarity
             FROM human_mouse_conserved_junctions
             """
-            conserved_df = pd.read_sql_query(conserved_query, conn)
+            conserved_df = db_config.execute_query(conserved_query)
 
             # Create lookup based on species...
             # For human: map human_junction_id -> (mouse_junction_id, sequence_similarity)
@@ -1812,8 +1796,9 @@ def create_junction_exon_visualization(gene_data: dict,
                         'conserved_junction_id': row['human_junction_id'],
                         'sequence_similarity': row['sequence_similarity']
                     }
-        finally:
-            conn.close()
+        except Exception:
+            # If conserved junctions query fails, continue without conservation data
+            pass
 
     if junctions:
         for i, junction in enumerate(junctions):
