@@ -1271,7 +1271,7 @@ class UserDataset:
         category = reference_summary.get('gene_protein_category')
         if category is not None:
             gene_items.append(('Gene Protein Category:', str(category)))
-        gene_items.append(('Reference Gene Perplexity:', fmt(reference_summary.get('gene_perplexity'))))
+        gene_items.append(('ENCODE4 Gene Perplexity:', fmt(reference_summary.get('gene_perplexity'))))
 
         metrics = self.gene_metrics(gene)
         if metrics is not None:
@@ -1298,9 +1298,9 @@ class UserDataset:
 
         if reference_summary:
             orf_items = [
-                ('Reference number of detected ORFs:', fmt_int(reference_summary.get('orf_potential'))),
-                ('Reference ORF Perplexity:', fmt(reference_summary.get('orf_perplexity'))),
-                ('Reference ORF Expressed Samples:', fmt_int(reference_summary.get('orf_expressed_samples'))),
+                ('ENCODE4 number of detected ORFs:', fmt_int(reference_summary.get('orf_potential'))),
+                ('ENCODE4 ORF Perplexity:', fmt(reference_summary.get('orf_perplexity'))),
+                ('ENCODE4 ORF Expressed Samples:', fmt_int(reference_summary.get('orf_expressed_samples'))),
             ]
         return {'gene': gene_items, 'orf': orf_items}
 
