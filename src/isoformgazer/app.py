@@ -3964,6 +3964,120 @@ def reset_custom_settings_on_gene_change(selected_gene):
 ######################################################################
 # SUMMARY BLOCK CALLBACKS
 ######################################################################
+# One-sentence descriptions shown when hovering over a Gene-Level / ORF-Level Summary label (Isoform Gazer data mode)
+DATABASE_SUMMARY_DESCRIPTIONS = {
+    'Gene Protein Category:': 'The functional gene category based on Protein Atlas, ENCODE for RNA-binding proteins, '
+    'and Housekeeping Atlas. Genes without a category are labeled "Other".',
+
+    'Gene Protein Categories:': 'The functional gene categories based on Protein Atlas, ENCODE for RNA-binding proteins, '
+    'and Housekeeping Atlas.',
+
+    'Number of detected transcripts:': 'How many of this gene\'s transcripts are expressed in the ENCODE4 samples.',
+
+    'Number of detected protein-coding transcripts:': (
+        'How many of this gene\'s protein-coding transcripts are expressed in the ENCODE4 samples.'
+    ),
+
+    'Gene Perplexity:': (
+        'The effective number of isoforms for this gene in the ENCODE4 samples calculated as 2^H, where H is Shannon entropy. This represents the diversity of isoform expression in a single metric.'
+    ),
+
+    'PTC Perplexity:': (
+        'The effective number of protein-coding isoforms per gene, calculated on re-scaled expression ratios among protein coding isoforms only.'
+    ),
+
+    'Gene Average TPM:': 'Average gene TPM across ENCODE4 samples in which the gene is expressed.',
+
+    'Gene Expressed Samples:': 'How many of the ENCODE4 samples express this gene.',
+
+    'Number of detected ORFs:': (
+        'How many distinct open reading frames (predicted protein-coding sequences) of this gene '
+        'are detected in the ENCODE4 samples.'
+    ),
+
+    'ORF Perplexity:': (
+        'Effective number of distinct ORFs per gene across ENCODE4 samples, calculated on ORF-level ratios '
+        'where isoform ratios sharing the same ORF are summed.'
+    ),
+
+    'ORF Expressed Samples:': 'How many of the ENCODE4 samples express an ORF of this gene.',
+}
+
+# One-sentence descriptions shown when hovering over a Gene-Level / ORF-Level Summary label (user data mode)
+USER_SUMMARY_DESCRIPTIONS = {
+    'Gene Protein Category:': 'The functional gene category based on Protein Atlas, ENCODE for RNA-binding proteins, '
+    'and Housekeeping Atlas. Genes without a category are labeled "Other".',
+
+    'Gene Protein Categories:': 'The functional gene categories based on Protein Atlas, ENCODE for RNA-binding proteins, '
+    'and Housekeeping Atlas.',
+
+    'ENCODE4 Gene Perplexity:': (
+        'The effective number of isoforms this gene expresses across the ENCODE4 reference data. '
+        '1 means one isoform dominates, and higher values mean expression is spread more evenly over more isoforms.'
+    ),
+
+    'Number of detected transcripts:': 'How many of this gene\'s transcripts have any expression (TPM > 0) in your uploaded samples.',
+
+    'Effective isoforms:': (
+        'The gene perplexity rounded to a whole number, which indicates how many isoforms meaningfully '
+        'contribute to this gene\'s expression in your data.'
+    ),
+
+    'Median per-sample Gene Perplexity:': (
+        'The median of the gene perplexity computed separately for each of your samples. '
+        'This represents the typical isoform diversity within a single sample.'
+    ),
+
+    'Gene Average TPM:': 'This gene\'s total expression (TPM summed over its transcripts), averaged across all of your samples.',
+
+    'Gene Expressed Samples:': 'How many of your samples express this gene at all (TPM > 0), out of the total number of samples.',
+
+    'Gene Perplexity:': 'The effective number of isoforms for this gene expressed in your data.',
+
+    'Number of junctions:': 'How many splice junctions of this gene appear in your uploaded short-read junction data.',
+
+    # ORF-Level Summary (reference values)
+    'ENCODE4 number of detected ORFs:': (
+        'How many distinct open reading frames (predicted protein-coding sequences) of this gene '
+        'are detected in the ENCODE4 reference data.'
+    ),
+
+    'ENCODE4 ORF Perplexity:': (
+        'The effective number of distinct proteins this gene produces in the reference data. '
+        '1 means one ORF dominates, whereas higher values mean expression is spread more evenly over more ORFs.'
+    ),
+
+    'ENCODE4 ORF Expressed Samples:': 'How many samples in the ENCODE4 reference data express an ORF of this gene.',
+}
+USER_DATA_GENE_PERPLEXITY_DESCRIPTION = (
+    'The effective number of isoforms this gene expresses across all of your samples combined: '
+    '1 means one isoform dominates, whereas higher values mean expression is spread more evenly over more isoforms.'
+)
+
+
+def user_summary_description(label, dataset_perplexity_labels=()):
+    """Hover description of a Gene-Level or ORF-Level Summary label, or None if there is none."""
+    if label in USER_SUMMARY_DESCRIPTIONS:
+        return USER_SUMMARY_DESCRIPTIONS[label]
+    if label in dataset_perplexity_labels:
+        return USER_DATA_GENE_PERPLEXITY_DESCRIPTION
+    return None
+
+
+def summary_label(label, description=None):
+    """Label of a summary item; with a description, hovering over it shows that description in a popup."""
+    if not description:
+        return html.Span(label, className='summary-label')
+    return html.Span(className='summary-label summary-label-has-tooltip', children=[
+        label,
+        html.Span(description, className='summary-label-tooltip', role='tooltip'),
+    ])
+
+
+def database_summary_label(label):
+    return summary_label(label, DATABASE_SUMMARY_DESCRIPTIONS.get(label))
+
+
 def protein_category_label(val):
     """'Gene Protein Categories:' when a gene has several (';'-separated) categories, singular otherwise."""
     categories = [cat.strip() for cat in str(val).split(';') if cat.strip()] if val is not None else []
@@ -4092,49 +4206,49 @@ def update_summary_blocks(selected_gene, species, custom_mode):
         if species != "Mouse" and gene_protein_category is not None:
             gene_summary.append(
                 html.Div(className='summary-item', children=[
-                    html.Span(protein_category_label(gene_protein_category), className='summary-label'),
+                    database_summary_label(protein_category_label(gene_protein_category)),
                     format_protein_category(gene_protein_category)
                 ])
             )
 
         gene_summary.extend([
             html.Div(className='summary-item', children=[
-                html.Span('Number of detected transcripts:', className='summary-label'),
+                database_summary_label('Number of detected transcripts:'),
                 html.Span(format_value(gene_potential, 'gene_potential'), className='summary-value')
             ]),
             html.Div(className='summary-item', children=[
-                html.Span('Number of detected protein-coding transcripts:', className='summary-label'),
+                database_summary_label('Number of detected protein-coding transcripts:'),
                 html.Span(format_value(ptc_potential, 'ptc_potential'), className='summary-value')
             ]),
             html.Div(className='summary-item', children=[
-                html.Span('Gene Perplexity:', className='summary-label'),
+                database_summary_label('Gene Perplexity:'),
                 html.Span(format_value(gene_perplexity), className='summary-value')
             ]),
             html.Div(className='summary-item', children=[
-                html.Span('PTC Perplexity:', className='summary-label'),
+                database_summary_label('PTC Perplexity:'),
                 html.Span(format_value(ptc_perplexity), className='summary-value')
             ]),
             html.Div(className='summary-item', children=[
-                html.Span('Gene Average TPM:', className='summary-label'),
+                database_summary_label('Gene Average TPM:'),
                 html.Span(format_value(gene_average_tpm), className='summary-value')
             ]),
             html.Div(className='summary-item', children=[
-                html.Span('Gene Expressed Samples:', className='summary-label'),
+                database_summary_label('Gene Expressed Samples:'),
                 html.Span(format_value(gene_expressed_samples), className='summary-value')
             ])
         ])
 
         orf_summary = [
             html.Div(className='summary-item', children=[
-                html.Span('Number of detected ORFs:', className='summary-label'),
+                database_summary_label('Number of detected ORFs:'),
                 html.Span(format_value(orf_potential, 'orf_potential'), className='summary-value')
             ]),
             html.Div(className='summary-item', children=[
-                html.Span('ORF Perplexity:', className='summary-label'),
+                database_summary_label('ORF Perplexity:'),
                 html.Span(format_value(orf_perplexity), className='summary-value')
             ]),
             html.Div(className='summary-item', children=[
-                html.Span('ORF Expressed Samples:', className='summary-label'),
+                database_summary_label('ORF Expressed Samples:'),
                 html.Span(format_value(orf_expressed_samples, 'ORF_expressed_samples'), className='summary-value')
             ])
         ]
@@ -7261,6 +7375,12 @@ def update_custom_summary_blocks(selected_gene, version, custom_mode, user_datas
         summary = dataset.gene_summary(selected_gene, get_reference_gene_summary(selected_gene, dataset.species))
         log_user_data('summary blocks', selected_gene, started)
 
+        # the upload's own perplexity label carries the user's dataset name (e.g. 'My PacBio Gene Perplexity:')
+        dataset_perplexity_labels = {
+            f'{dataset.longread_name} Gene Perplexity:',
+            f'{dataset.shortread_name} Gene Perplexity:',
+        }
+
         def render(items):
             blocks = []
             for label, value in items:
@@ -7269,10 +7389,8 @@ def update_custom_summary_blocks(selected_gene, version, custom_mode, user_datas
                     label = protein_category_label(value)
                 else:
                     value_component = html.Span(value, className='summary-value')
-                blocks.append(html.Div(className='summary-item', children=[
-                    html.Span(label, className='summary-label'),
-                    value_component
-                ]))
+                label_component = summary_label(label, user_summary_description(label, dataset_perplexity_labels))
+                blocks.append(html.Div(className='summary-item', children=[label_component, value_component]))
             return blocks
 
         gene_summary = render(summary['gene'])

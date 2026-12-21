@@ -180,6 +180,39 @@ html, body {
     margin-right: 15px;
 }
 
+/* Custom mode: one-sentence description shown while hovering a Gene-Level / ORF-Level Summary label */
+.summary-item:has(.summary-label-has-tooltip) {
+    position: relative;
+}
+
+.summary-label-has-tooltip {
+    cursor: help;
+}
+
+.summary-label-tooltip {
+    display: none;
+    position: absolute;
+    top: calc(100% + 2px);
+    left: 0;
+    right: 0;
+    z-index: 2000;
+    padding: 8px 12px;
+    background: white;
+    color: #1C1C2C;
+    border: 2px solid #EDAE49;
+    border-radius: 8px;
+    box-shadow: 0 8px 24px rgba(90, 42, 145, 0.3);
+    font-size: 12px;
+    font-weight: 400;
+    line-height: 1.5;
+    text-align: left;
+    pointer-events: none;
+}
+
+.summary-label-has-tooltip:hover .summary-label-tooltip {
+    display: block;
+}
+
 .summary-value {
     color: #1C1C2C;
     font-size: 13px;
