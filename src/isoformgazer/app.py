@@ -38,7 +38,7 @@ from data_utils import (
     get_all_gene_options, create_custom_spinner, validate_filter_input,
     is_cache_valid, load_default_gene_cache, save_default_gene_cache,
     generate_default_gene_cache, get_default_gene_cache_path, extract_gtf_attr_val,
-    get_table_prefix
+    get_table_prefix, ensure_isoform_hash_ids
 )
 from junction_utils import (
     create_summary_clustergram, create_gene_clustergram,
@@ -1130,6 +1130,8 @@ db_path = setup_local_database(
     include_conserved_junctions=include_conserved_junctions_arg,
     force_rebuild=force_rebuild_arg
 )
+# 'Hash ID' column of the isoform master table (added once to databases built before it existed)
+hash_ids_added = ensure_isoform_hash_ids(db_path)
 base_dir = os.path.dirname(os.path.abspath(__file__))
 
 # Cache for default gene AACS
@@ -1137,7 +1139,7 @@ DEFAULT_GENE = 'AACS'
 default_gene_cache = None
 cache_loaded_from_disk = False
 
-if is_cache_valid(base_dir, db_path):
+if not hash_ids_added and is_cache_valid(base_dir, db_path):
     default_gene_cache = load_default_gene_cache(base_dir)
     cache_loaded_from_disk = True
 
@@ -1533,6 +1535,13 @@ header = html.Div(className='app-header', children=[
 # Columns of the built-in (database) master tables. Kept as constants so they can be restored after
 # the tables were re-configured for custom user data (see control_custom_data_layout).
 ISOFORM_DB_COLUMNS = get_master_table_columns(db_path, table_name='isoforms')
+# 'Hash ID' sits right after the transcript ID (ALTER TABLE added it as the last database column)
+_hash_column = next((c for c in ISOFORM_DB_COLUMNS if c['id'] == 'hash_id'), None)
+if _hash_column is not None:
+    ISOFORM_DB_COLUMNS.remove(_hash_column)
+    _hash_column['name'] = 'Hash ID'
+    _transcript_index = next((i for i, c in enumerate(ISOFORM_DB_COLUMNS) if c['id'] == 'transcript'), 0)
+    ISOFORM_DB_COLUMNS.insert(_transcript_index + 1, _hash_column)
 ISOFORM_DB_HIDDEN_COLUMNS = ['id', 'gene_id', 'gene_name', 'gene_potential', 'gene_perplexity',
                              'gene_protein_category', 'gene_gencode_v46_basic_transcript_counts',
                              'gene_average_tpm', 'gene_total_tpm', 'ptc_potential', 'ptc_perplexity',

@@ -217,6 +217,61 @@ def get_master_table_columns(db_path: str, table_name: str) -> list:
     return columns
 
 
+def _psl_coordinates(text):
+    """'827299, 829002, 847653,' -> [827299, 829002, 847653] (PSL list columns end with a comma)."""
+    return [int(value) for value in str(text or '').replace(' ', '').split(',') if value]
+
+
+def ensure_isoform_hash_ids(db_path):
+    """
+    Make sure every isoform master table ('isoforms', 'mouse_isoforms') has a ``hash_id`` column:
+    the transcript hash ID computed from its PSL exon structure, for annotated (ENST...) and novel
+    isoforms alike. Novel isoforms are already named by this hash. Mono-exonic transcripts have no
+    splice junctions to hash and are left empty.
+
+    Older databases are migrated once, in place, at startup (about 10s for the human table).
+    A newly built database gets the column the same way. 
+
+    Returns True when a table was updated (the default gene cache then has rows without the column).
+    """
+    from isoform_utils import calculate_single_isoform_hash  # local import: isoform_utils imports data_utils
+
+    updated = False
+    conn = sqlite3.connect(db_path, timeout=600)
+    try:
+        tables = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        for prefix in ('', 'mouse_'):
+            isoforms_table, psl_table = f"{prefix}isoforms", f"{prefix}psl_data"
+            if isoforms_table not in tables or psl_table not in tables:
+                continue
+            conn.execute("BEGIN IMMEDIATE")  # take the write lock before checking, so only one process migrates
+            columns = {row[1] for row in conn.execute(f"PRAGMA table_info({isoforms_table})")}
+            if 'hash_id' in columns:
+                conn.rollback()
+                continue
+            print(f"Adding transcript hash IDs to {isoforms_table} (one-time database update)...", flush=True)
+            conn.execute(f"ALTER TABLE {isoforms_table} ADD COLUMN hash_id TEXT")
+            updates = []
+            for isoform_id, tstarts, blocksizes in conn.execute(
+                    f"SELECT id, tStarts, blockSizes FROM {psl_table} WHERE blockCount > 1"):
+                try:
+                    updates.append((calculate_single_isoform_hash(_psl_coordinates(tstarts),
+                                                                  _psl_coordinates(blocksizes)), isoform_id))
+                except (ValueError, TypeError):
+                    continue  # malformed PSL row: leave the hash empty
+            conn.executemany(f"UPDATE {isoforms_table} SET hash_id = ? WHERE id = ?", updates)
+            conn.commit()
+            updated = True
+            print(f"  Added {len(updates):,} hash IDs to {isoforms_table}.", flush=True)
+    except sqlite3.OperationalError as exc:
+        # e.g. a read-only database: the table then simply has no Hash ID column
+        conn.rollback()
+        print(f"WARNING: could not add transcript hash IDs to the database: {exc}", flush=True)
+    finally:
+        conn.close()
+    return updated
+
+
 def get_column_types(db_path, table_name):
     """Get data types for columns in a table"""
     conn = sqlite3.connect(db_path)

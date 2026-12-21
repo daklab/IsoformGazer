@@ -1281,7 +1281,7 @@ class UserDataset:
             {'name': 'Gene Name', 'id': 'gene_name', 'type': 'text'},
             {'name': 'Gene Id', 'id': 'gene_id', 'type': 'text'},
             {'name': 'Transcript Id', 'id': 'transcript_id', 'type': 'text'},
-            {'name': 'Hash Id', 'id': 'hash_id', 'type': 'text'},
+            {'name': 'Hash ID', 'id': 'hash_id', 'type': 'text'},
             {'name': 'Source', 'id': 'transcript_source', 'type': 'text'},
             {'name': 'Isoform Annotated', 'id': 'isoform_annotated', 'type': 'numeric'},
             {'name': 'Isoform Number Of Exons', 'id': 'isoform_number_of_exons', 'type': 'numeric'},
