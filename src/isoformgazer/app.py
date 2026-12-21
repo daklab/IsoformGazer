@@ -75,6 +75,7 @@ RANDOM_SEED = 18
 np.random.seed(RANDOM_SEED)
 
 # Shown under the GENCODE release dropdown of the custom-mode Query tab
+STRUCTURE_PLOT_TITLE = 'Transcripts and Junctions Structure Plot'
 GENCODE_DROPDOWN_DESCRIPTION = ('GENCODE transcripts missing from your data are added to every gene '
                                 '(grey in the structure plot)')
 
@@ -2393,7 +2394,8 @@ app.layout = html.Div(className='app-layout', children=[
                 html.Div(className='top-panel-container', children=[
                     html.Div(className='top-panel-with-header', children=[
                         html.H2(id='structure-plot-header', className='top-panel-header', children=[
-                            "Transcripts and Junctions Structure Plot",
+                            # user data: '... with GENCODE V50' is appended (see update_structure_plot_title)
+                            html.Span(id='structure-plot-title', children=STRUCTURE_PLOT_TITLE),
                             # filled in for user data only: where the transcripts / junctions shown come from
                             # (appears when hovering the header, see .structure-source-tooltip)
                             html.Div(id='structure-plot-source-info', className='structure-source-tooltip')
@@ -7255,6 +7257,26 @@ app.clientside_callback(
     }
     """,
     dash.dependencies.Output('structure-plot-source-info', 'children'),
+    [dash.dependencies.Input('atse-map', 'figure'),
+     dash.dependencies.Input('top-barplot', 'figure'),
+     dash.dependencies.Input('hide-junctions-toggle', 'value'),
+     dash.dependencies.Input('custom-mode-store', 'data')]
+)
+
+
+# Title of the top structure plot panel: in custom mode, names the GENCODE release merged into the upload
+app.clientside_callback(
+    """
+    function(junctionFigure, transcriptFigure, hideJunctions, mode) {
+        const title = '""" + STRUCTURE_PLOT_TITLE + """';
+        if (mode !== 'custom') { return title; }
+        const hidden = Array.isArray(hideJunctions) ? hideJunctions.length > 0 : Boolean(hideJunctions);
+        const figure = hidden ? transcriptFigure : junctionFigure;
+        const label = figure && figure.layout && figure.layout.meta && figure.layout.meta.reference_label;
+        return label ? title + ' with ' + label : title;
+    }
+    """,
+    dash.dependencies.Output('structure-plot-title', 'children'),
     [dash.dependencies.Input('atse-map', 'figure'),
      dash.dependencies.Input('top-barplot', 'figure'),
      dash.dependencies.Input('hide-junctions-toggle', 'value'),

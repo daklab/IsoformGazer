@@ -831,7 +831,8 @@ def create_user_data_structure_plot(dataset: UserDataset,
 
     fig.update_layout(
         title={'text': title, 'font': {'size': 18}, 'x': 0.5, 'xanchor': 'center'},
-        meta={'source_info': source_info},
+        meta={'source_info': source_info,
+              'reference_label': dataset.reference_label if dataset.reference_index() is not None else None},
         xaxis=dict(
             title=f"Genomic position on {info.get('chrom', '')} (bp)",
             showgrid=True, gridcolor='rgba(128,128,128,0.2)', tickformat=',', zeroline=False,
