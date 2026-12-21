@@ -330,6 +330,16 @@ class GTFIndex:
         gi = self._gene_code.get(gene)
         return self._gene_ids[gi] if gi is not None else ''
 
+    def gene_key_for_id(self, gene_id: str) -> Optional[str]:
+        """Gene key of a gene_id, ignoring the version suffix (``ENSG00000100320.23`` -> ``RBFOX2``)."""
+        by_id = getattr(self, '_gene_key_by_id', None)
+        if by_id is None:
+            by_id = {}
+            for key, identifier in zip(self._gene_keys, self._gene_ids):
+                by_id.setdefault(identifier.split('.')[0], key)
+            self._gene_key_by_id = by_id
+        return by_id.get(str(gene_id).split('.')[0]) if gene_id else None
+
     def n_gene_transcripts(self, gene: str) -> int:
         gi = self._gene_code.get(gene)
         return int(self._transcripts_per_gene[gi]) if gi is not None else 0

@@ -23,12 +23,15 @@ import plotly.graph_objs as go
 from data_utils import apply_distance_preprocessing, get_plotly_colorscale
 from isoform_utils import create_empty_isoform_message
 from junction_utils import apply_colorscale_to_clustergram, create_empty_clustergram_message
+from gencode_reference import GENCODE_SOURCE
 from user_data_processing import LONGREAD, SHORTREAD, UserDataset
 
 INTRON_COLOR = '#85929E'
 JUNCTION_COLOR = '#85929E'
 # Junctions of the GTF that the short-read data did not capture (no reads in any sample)
 UNDETECTED_JUNCTION_COLOR = '#DDE1E4'
+# GENCODE transcripts merged into an upload (no expression data), grey as in the built-in data
+GENCODE_TRANSCRIPT_COLOR = '#808080'
 
 # Every junction gets its own labelled row (as in the built-in data). Only beyond this many junctions
 # do they start sharing rows, in which case the IDs remain available in the hover text.
@@ -302,14 +305,14 @@ def select_structure_features(dataset: UserDataset,
 
     ``transcript_row_ids`` are ``id`` values of the long-read isoform table and
     ``junction_ids`` are ``junction_id`` values of the junction table; empty /
-    ``None`` means "no filter".
+    ``None`` means "no filter". The transcripts include the GENCODE transcripts the upload lacks.
     """
-    modality = dataset.structure_modality(gene)
-    transcripts = dataset.transcripts(gene, modality)
+    modality = dataset.structure_modality(gene) or GENCODE_SOURCE
+    transcripts = dataset.display_transcripts(gene)
 
     # 1. the isoform master table (long-read uploads) selects transcripts
     transcripts_filtered = False
-    if transcript_row_ids and modality == LONGREAD:
+    if transcript_row_ids and dataset.has_longread and modality != SHORTREAD:
         wanted = set()
         for row_id in transcript_row_ids:
             try:
@@ -487,8 +490,9 @@ def create_user_data_structure_plot(dataset: UserDataset,
         return create_empty_isoform_message("Select a gene to view transcript structures")
 
     modality = dataset.structure_modality(gene)
-    if modality is None:
-        return create_empty_isoform_message(f"Gene {gene} was not found in the uploaded GTF")
+    if modality is None and not dataset.display_transcripts(gene):
+        return create_empty_isoform_message(
+            f"Gene {gene} was not found in the uploaded GTF or in {dataset.reference_label}")
 
     transcripts, junctions = select_structure_features(
         dataset, gene, transcript_row_ids, junction_ids, show_junctions
@@ -512,12 +516,15 @@ def create_user_data_structure_plot(dataset: UserDataset,
         abundance = dataset.isoform_abundance(gene, modality, tissue=tissue_name)
         abundance_label = f"{tissue_name} TPM"
     if average_tpm is not None:
-        transcripts = sorted(transcripts, key=lambda t: -float(average_tpm.get(t['transcript_id'], 0.0)))
+        # GENCODE transcripts the upload lacks have no TPM: they stay below the uploaded ones
+        transcripts = sorted(transcripts, key=lambda t: (
+            t.get('source') == GENCODE_SOURCE, -float(average_tpm.get(t['transcript_id'], 0.0))))
     use_abundance_colors = bool(color_by_abundance) and abundance is not None
     tpm_min = tpm_max = 0.0
     tpm_decimals = 2
     if abundance is not None:
-        shown_tpm = [float(abundance.get(t['transcript_id'], 0.0)) for t in transcripts]
+        shown_tpm = [float(abundance.get(t['transcript_id'], 0.0)) for t in transcripts
+                     if t.get('source') != GENCODE_SOURCE] or [0.0]
         # more than two decimals when the transcripts' values are too close to tell apart otherwise
         tpm_decimals = _abundance_decimals(shown_tpm)
         if use_abundance_colors:
@@ -567,10 +574,13 @@ def create_user_data_structure_plot(dataset: UserDataset,
     for transcript in transcripts:
         transcript_id = transcript['transcript_id']
         y = transcript_y[transcript_id]
-        tpm = float(abundance.get(transcript_id, 0.0)) if abundance is not None else None
+        from_reference = transcript.get('source') == GENCODE_SOURCE
+        tpm = float(abundance.get(transcript_id, 0.0)) if abundance is not None and not from_reference else None
 
         if transcript_id in individual_transcript_colors:
             color = individual_transcript_colors[transcript_id]
+        elif from_reference:
+            color = GENCODE_TRANSCRIPT_COLOR
         elif use_abundance_colors:
             fraction = (tpm - tpm_min) / (tpm_max - tpm_min) if tpm_max > tpm_min else 0.5
             color = _sample_color(stops, _quantize(fraction))
@@ -592,6 +602,8 @@ def create_user_data_structure_plot(dataset: UserDataset,
             )
             if tpm is not None:
                 text += f"<br>{abundance_label}: {_format_abundance(tpm, tpm_decimals)}"
+            if from_reference:
+                text += f"<br>Source: {dataset.reference_label}"
             for x in _hover_points(x0, x1, exon_hover_points):
                 hover_x.append(x)
                 hover_y.append(y)
@@ -712,6 +724,8 @@ def create_user_data_structure_plot(dataset: UserDataset,
                 junction_note += f", {n_novel:,} novel (in the counts matrix, not in the GTF)"
             if undetected:
                 junction_note += f"; {len(undetected):,} not detected in the short-read data (grey)"
+        elif source == GENCODE_SOURCE:
+            junction_note = f"{len(junctions):,} imputed from the {dataset.reference_label} transcripts"
         else:
             junction_note = f"{len(junctions):,} imputed from the {dataset.longread_name} long-read transcripts"
 
@@ -783,7 +797,8 @@ def create_user_data_structure_plot(dataset: UserDataset,
     # ---- layout ------------------------------------------------------------
     # Same title as the built-in Isoform Gazer structure plot. Where the transcripts and junctions come
     # from is kept in ``layout.meta`` and shown when hovering the panel header in the app.
-    structure_name = dataset.longread_name if modality == LONGREAD else dataset.shortread_name
+    structure_name = (dataset.longread_name if modality == LONGREAD
+                      else dataset.shortread_name if modality == SHORTREAD else None)
     gene_id = str(info.get('gene_id') or '')
     gene_label = f"{gene} ({gene_id})" if gene_id and gene_id != gene else str(gene)
     title_subject = 'Splice Junctions and Transcripts' if show_junctions else 'Transcripts'
@@ -792,10 +807,15 @@ def create_user_data_structure_plot(dataset: UserDataset,
         f"(Coordinates: {region_start} - {region_end}, Strand: {info.get('strand', '')})"
     )
 
-    source_info = [
-        f"Transcripts: {n_transcripts:,} from {structure_name} "
-        f"({'long-read' if modality == LONGREAD else 'short-read'} GTF)"
-    ]
+    n_reference = sum(1 for t in transcripts if t.get('source') == GENCODE_SOURCE)
+    transcript_sources = []
+    if n_transcripts > n_reference:
+        transcript_sources.append(f"{n_transcripts - n_reference:,} from {structure_name} "
+                                  f"({'long-read' if modality == LONGREAD else 'short-read'} GTF)")
+    if n_reference:
+        transcript_sources.append(f"{n_reference:,} from {dataset.reference_label} "
+                                  f"(grey: annotated, not in the uploaded data)")
+    source_info = [f"Transcripts: {'; '.join(transcript_sources)}"]
     if junction_note:
         source_info.append(f"Junctions: {junction_note}")
     elif show_junctions:

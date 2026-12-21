@@ -61,6 +61,10 @@ from user_data_processing import (
     start_preprocessing_job, get_preprocessing_job, remove_session_uploads
 )
 from user_data_parsing import set_cache_dir
+from gencode_reference import (
+    release_options, default_release, valid_release, release_label, database_species,
+    is_reference_ready, start_reference_job, get_reference_job
+)
 from flask import request as flask_request
 from user_data_visualization import (
     create_user_data_structure_plot, create_user_data_clustergram,
@@ -69,6 +73,10 @@ from user_data_visualization import (
 
 RANDOM_SEED = 18
 np.random.seed(RANDOM_SEED)
+
+# Shown under the GENCODE release dropdown of the custom-mode Query tab
+GENCODE_DROPDOWN_DESCRIPTION = ('GENCODE transcripts missing from your data are added to every gene '
+                                '(grey in the structure plot)')
 
 ###################################################################
 # SQLLITE DATABASE SETUP
@@ -1790,6 +1798,20 @@ app.layout = html.Div(className='app-layout', children=[
                                                 'whiteSpace': 'pre-line'})
                             ]),
 
+                            html.H2('GENCODE Annotation', className='alignment-settings-section'),
+                            html.Div(className='app-controls-block', children=[
+                                dcc.Dropdown(
+                                    id='custom-mode-gencode-dropdown',
+                                    options=[],
+                                    value=None,
+                                    searchable=False,
+                                    clearable=False
+                                ),
+                                html.Div(id='custom-mode-gencode-status', className='app-controls-desc',
+                                         children=GENCODE_DROPDOWN_DESCRIPTION),
+                                dcc.Interval(id='gencode-prepare-interval', interval=1000, disabled=True),
+                            ]),
+
                             html.H2('Search by Gene', className='alignment-settings-section'),
                             html.Div(className='app-controls-block', children=[
                                 dcc.Dropdown(
@@ -2961,6 +2983,7 @@ app.layout.children.extend([
                             id='user-data-species-dropdown',
                             options=[
                                 {'label': 'Human (GRCh38)', 'value': 'Human'},
+                                {'label': 'Mouse (GRCm39)', 'value': 'Mouse_GRCm39'},
                                 {'label': 'Mouse (GRCm38)', 'value': 'Mouse'}
                             ],
                             value='Human',
@@ -4032,7 +4055,10 @@ USER_SUMMARY_DESCRIPTIONS = {
 
     'Gene Expressed Samples:': 'How many of your samples express this gene at all (TPM > 0), out of the total number of samples.',
 
-    'Gene Perplexity:': 'The effective number of isoforms for this gene expressed in your data.',
+    'Gene Perplexity:': (
+        'The effective number of isoforms for this gene expressed in your data '
+        '(N/A when your data has no counts for this gene, e.g. a gene only GENCODE has).'
+    ),
 
     'Number of junctions:': 'How many splice junctions of this gene appear in your uploaded short-read junction data.',
 
@@ -5052,7 +5078,7 @@ def update_atse_visualization(selected_gene, filtered_junction_ids, filtered_tra
                 color_by_abundance=color_by_abundance,
                 color_junctions_by_psi=color_junctions_by_psi,
                 colorscale=structure_colorscale,
-                reference=get_reference_gene_annotation(selected_gene, dataset.species) if dataset else None,
+                reference=user_reference_annotation(dataset, selected_gene),
                 abundance_type=abundance_type,
                 tissue_name=tissue_name,
                 individual_transcript_colors=individual_transcript_colors,
@@ -6162,7 +6188,25 @@ def update_abundance_dropdowns(color_type, selected_gene, species, data_version,
 DATABASE_LEFT_PANEL_TITLE = "ENCODE4 BULK RNA-SEQ LONG-READ DATA"
 DATABASE_RIGHT_PANEL_TITLE = ("TABULA SAPIENS 2.0 PSEUDOBULKED SMART-SEQ2 SINGLE-CELL AND ALLEN BRAIN "
                               "SINGLE NUCLEI FOR BRAIN DATA")
-SPECIES_LABELS = {'Human': 'Human (GRCh38)', 'Mouse': 'Mouse (GRCm38)'}
+SPECIES_LABELS = {'Human': 'Human (GRCh38)', 'Mouse_GRCm39': 'Mouse (GRCm39)', 'Mouse': 'Mouse (GRCm38)'}
+# Upload species whose coordinates match the Isoform Gazer database's own GENCODE tables
+DATABASE_ASSEMBLY_SPECIES = {'Human', 'Mouse'}
+
+
+def user_reference_annotation(dataset, gene):
+    """
+    Reference that flags the user's isoforms / junctions as annotated: the GENCODE release merged into
+    the upload, or (while that release is still being prepared) the database's GENCODE table when it is
+    on the same genome assembly as the upload.
+    """
+    if dataset is None or not gene:
+        return None
+    annotation = dataset.reference_annotation(gene)
+    if annotation is not None:
+        return annotation
+    if dataset.species in DATABASE_ASSEMBLY_SPECIES:
+        return get_reference_gene_annotation(gene, database_species(dataset.species))
+    return None
 
 
 def validate_user_table_filter(user_dataset_data, table, filter_query):
@@ -6852,7 +6896,14 @@ def build_data_summary(summary):
         return html.Div([html.Span(f'{label}: ', style={'fontWeight': 'bold'}), html.Span(value)],
                         style={'marginBottom': '6px'})
 
-    children = [stat('Genes detected', f"{summary['n_genes']:,}")]
+    # Each upload lists its own gene count; a combined count is shown only when a long-read and a
+    # short-read upload cover different genes (otherwise it would repeat the per-upload 'Genes').
+    children = []
+    if any(entry['n_genes'] != summary['n_genes'] for entry in summary['modalities']):
+        children.append(stat('Genes in either upload', f"{summary['n_genes']:,}"))
+        children.append(html.Div('Genes found in the long-read or short-read upload (or both); '
+                                 'the counts below are per upload.',
+                                 style={'fontStyle': 'italic', 'marginBottom': '6px'}))
     for entry in summary['modalities']:
         kind = 'Long-read' if entry['modality'] == LONGREAD else 'Short-read'
         block = [
@@ -6898,6 +6949,16 @@ def build_data_summary(summary):
                                   style={'fontStyle': 'italic', 'marginBottom': '6px'}))
         children.extend(block)
 
+    gencode = summary.get('gencode')
+    if gencode:
+        children.append(html.Div(f"Merged annotation: {gencode['label']}",
+                                 style={'fontWeight': 'bold', 'color': '#301279', 'margin': '10px 0 6px 0'}))
+        children.append(stat('GENCODE genes / transcripts',
+                             f"{gencode['n_genes']:,} / {gencode['n_transcripts']:,}"))
+        children.append(html.Div('All uploaded data is concatenated with GENCODE transcripts from this annotation version. ' \
+        'Any transcripts missing from your data will appear in grey in the structure plot.',
+                                 style={'fontStyle': 'italic', 'marginBottom': '6px'}))
+
     for warning in summary.get('warnings', []):
         children.append(html.Div(f"Note: {warning}", style={'color': '#8a6d3b', 'marginTop': '8px'}))
 
@@ -6931,6 +6992,8 @@ def preprocess_user_data(n_clicks, pending_upload, species, longread_name, short
     upload['longread_name'] = (longread_name or '').strip()
     upload['shortread_name'] = (shortread_name or '').strip()
     upload['species'] = species or 'Human'
+    # merged into the upload; can be changed later in the Query tab
+    upload['gencode_release'] = default_release(upload['species'])
 
     job_id = start_preprocessing_job(upload)
     print(f"[USER DATA] preprocessing started (job {job_id[:8]})", flush=True)
@@ -7041,6 +7104,9 @@ def enable_visualize_button(selected_gene):
      dash.dependencies.Output('user-data-version-store', 'data', allow_duplicate=True),
      dash.dependencies.Output('previous-gene-selection-store', 'data'),
      dash.dependencies.Output('custom-mode-species-display', 'children'),
+     dash.dependencies.Output('custom-mode-gencode-dropdown', 'options'),
+     dash.dependencies.Output('custom-mode-gencode-dropdown', 'value'),
+     dash.dependencies.Output('custom-mode-gencode-dropdown', 'disabled'),
      dash.dependencies.Output('loading-top-structure-plot', 'display', allow_duplicate=True),
      dash.dependencies.Output('loading-top-transcript-plot', 'display', allow_duplicate=True),
      dash.dependencies.Output('loading-isoform-heatmap', 'display', allow_duplicate=True),
@@ -7075,6 +7141,7 @@ def handle_visualize_gene_click(n_clicks, selected_gene, preprocessing_status, p
 
     # Remember which Isoform Gazer gene was open so it can be restored when leaving custom mode
     previous_gene = (current_gene or DEFAULT_GENE) if current_mode != 'custom' else no_update
+    gencode_options = release_options(dataset.species)
 
     return (
         {'display': 'none'},  # Close modal
@@ -7092,6 +7159,9 @@ def handle_visualize_gene_click(n_clicks, selected_gene, preprocessing_status, p
         (version or 0) + 1,  # Tell the views that the displayed data changed
         previous_gene,
         describe_user_dataset(dataset),
+        gencode_options,
+        dataset.gencode_release,
+        len(gencode_options) <= 1,  # e.g. Mouse (GRCm38): M25 is the only GRCm38 release
         # Cover every plot with its loading animation right away. The plot callbacks only start once the
         # tables and filters of the new gene are ready, and until then the plots would otherwise keep
         # showing the Isoform Gazer data. Each animation is released when its plot's new figure arrives
@@ -7101,6 +7171,60 @@ def handle_visualize_gene_click(n_clicks, selected_gene, preprocessing_status, p
         'show' if hide_junctions else no_update,
         'show',
         'show'
+    )
+
+
+# GENCODE release merged into the upload: switching it re-renders every view; a release this server has
+# not prepared yet is downloaded / indexed in the background first (followed by 'gencode-prepare-interval')
+@app.callback(
+    [dash.dependencies.Output('user-dataset-store', 'data', allow_duplicate=True),
+     dash.dependencies.Output('user-data-version-store', 'data', allow_duplicate=True),
+     dash.dependencies.Output('gencode-prepare-interval', 'disabled'),
+     dash.dependencies.Output('custom-mode-gencode-status', 'children')],
+    [dash.dependencies.Input('custom-mode-gencode-dropdown', 'value'),
+     dash.dependencies.Input('gencode-prepare-interval', 'n_intervals')],
+    [dash.dependencies.State('user-dataset-store', 'data'),
+     dash.dependencies.State('user-data-version-store', 'data'),
+     dash.dependencies.State('custom-mode-store', 'data')],
+    prevent_initial_call=True
+)
+def select_gencode_release(selected_release, n_intervals, user_dataset_data, version, custom_mode):
+    """Merge another GENCODE release into the active upload (once this server has it ready)."""
+    if custom_mode != 'custom' or not user_dataset_data or not selected_release:
+        raise PreventUpdate
+    species = user_dataset_data.get('species')
+    # only releases offered for the upload's species are accepted (the value comes from the browser)
+    if valid_release(species, selected_release) != str(selected_release):
+        raise PreventUpdate
+    release = str(selected_release)
+    current = valid_release(species, user_dataset_data.get('gencode_release'))
+    label = release_label(release)
+    dropdown_changed = any(t['prop_id'].startswith('custom-mode-gencode-dropdown') for t in callback_context.triggered)
+
+    def activate():
+        if release == current:
+            return no_update, no_update, True, GENCODE_DROPDOWN_DESCRIPTION
+        print(f"[USER DATA] GENCODE release switched to {label}", flush=True)
+        return (dict(user_dataset_data, gencode_release=release), (version or 0) + 1, True,
+                GENCODE_DROPDOWN_DESCRIPTION)
+
+    if is_reference_ready(release):
+        return activate()
+
+    job = get_reference_job(release)
+    if job is None or (job['state'] == 'error' and dropdown_changed):
+        job = start_reference_job(release)
+    if job['state'] == 'done':
+        return activate()
+    if job['state'] == 'error':
+        return no_update, no_update, True, html.Span(
+            f"{job['error']} Your data is still shown with {release_label(current)}.", style={'color': '#a94442'})
+
+    fraction = job.get('fraction')
+    percent = f" ({int(round(100 * fraction))}%)" if fraction is not None else ''
+    return no_update, no_update, False, (
+        f"Preparing {label} (first use on this server): {job['message']}{percent}. "
+        f"Your data is shown with {release_label(current)} until it is ready."
     )
 
 
@@ -7369,10 +7493,12 @@ def update_custom_summary_blocks(selected_gene, version, custom_mode, user_datas
         if dataset is None or not selected_gene:
             return placeholder("Select a gene to view summary information"), placeholder("Select a gene to view summary information")
         if not dataset.has_gene(selected_gene):
-            return placeholder("Gene not found in the uploaded data"), placeholder("Gene not found in the uploaded data")
+            missing = f"Gene not found in the uploaded data or in {dataset.reference_label}"
+            return placeholder(missing), placeholder(missing)
 
         started = time.time()
-        summary = dataset.gene_summary(selected_gene, get_reference_gene_summary(selected_gene, dataset.species))
+        summary = dataset.gene_summary(selected_gene,
+                                       get_reference_gene_summary(selected_gene, database_species(dataset.species)))
         log_user_data('summary blocks', selected_gene, started)
 
         # the upload's own perplexity label carries the user's dataset name (e.g. 'My PacBio Gene Perplexity:')
@@ -7437,7 +7563,7 @@ def prepare_user_data_for_master_tables(selected_gene, version, left_sort_by, ri
             return [], []
 
         started = time.time()
-        reference = get_reference_gene_annotation(selected_gene, dataset.species)
+        reference = user_reference_annotation(dataset, selected_gene)
         isoform_columns, _ = dataset.isoform_columns()
         junction_columns, _ = dataset.junction_columns()
         isoform_rows = apply_table_query(dataset.isoform_table(selected_gene, reference),

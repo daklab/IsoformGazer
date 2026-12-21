@@ -29,6 +29,7 @@ import pandas as pd
 
 from data_loading_utils import validate_counts_matrix_format
 from user_data_parsing import ExpressionMatrix, GTFIndex, UserDataError, quick_validate_gtf
+from gencode_reference import GENCODE_SOURCE, get_reference_index, release_label, valid_release
 
 __all__ = [
     'UserDataError', 'UserDataset', 'apply_table_query', 'validate_table_filter',
@@ -303,6 +304,13 @@ def isoform_hash(exons: List[Tuple[int, int]]) -> str:
 
 
 _ENSEMBL_TRANSCRIPT_RE = re.compile(r'^ENS[A-Z]*T\d+')
+# An Ensembl/GENCODE transcript ID anywhere inside a transcript ID (e.g. ``L2HGDH::ENST00000267436.9``).
+_EMBEDDED_ENSEMBL_TRANSCRIPT_RE = re.compile(r'ENS[A-Z]*T\d+')
+
+
+def _embedded_transcript_ids(transcript_id: str) -> List[str]:
+    """Unversioned Ensembl/GENCODE transcript IDs contained in ``transcript_id``."""
+    return _EMBEDDED_ENSEMBL_TRANSCRIPT_RE.findall(transcript_id or '')
 
 
 # ---------------------------------------------------------------------------
@@ -487,6 +495,14 @@ def _splice_site_clusters(junction_keys: List[Tuple[int, int]]) -> List[int]:
 # The dataset
 # ---------------------------------------------------------------------------
 
+def _chrom_name(chrom: str) -> str:
+    """Chromosome name without UCSC / Ensembl style differences ('chr1' == '1', 'chrM' == 'MT')."""
+    name = str(chrom)
+    if name.lower().startswith('chr'):
+        name = name[3:]
+    return 'MT' if name.upper() in ('M', 'MT') else name.upper()
+
+
 def _existing(path: Optional[str]) -> Optional[str]:
     return path if path and os.path.isfile(path) else None
 
@@ -524,7 +540,8 @@ class UserDataset:
                  shortread_counts: Optional[str] = None,
                  longread_name: str = '',
                  shortread_name: str = '',
-                 species: str = 'Human'):
+                 species: str = 'Human',
+                 gencode_release: Optional[str] = None):
         self.longread_gtf = _existing(longread_gtf)
         self.longread_counts = _existing(longread_counts)
         self.shortread_gtf = _existing(shortread_gtf)
@@ -532,6 +549,8 @@ class UserDataset:
         self.longread_name = (longread_name or '').strip() or DEFAULT_LONGREAD_NAME
         self.shortread_name = (shortread_name or '').strip() or DEFAULT_SHORTREAD_NAME
         self.species = species or 'Human'
+        # GENCODE release merged into the upload (always one of the releases offered for the species)
+        self.gencode_release = valid_release(self.species, gencode_release)
 
     # -- construction -------------------------------------------------------
 
@@ -547,6 +566,7 @@ class UserDataset:
             longread_name=upload.get('longread_name', ''),
             shortread_name=upload.get('shortread_name', ''),
             species=upload.get('species', 'Human'),
+            gencode_release=upload.get('gencode_release'),
         )
 
     # -- what was uploaded --------------------------------------------------
@@ -573,7 +593,15 @@ class UserDataset:
 
     @property
     def cache_key(self) -> tuple:
-        return (self.longread_gtf, self.longread_counts, self.shortread_gtf, self.shortread_counts)
+        # the GENCODE release only counts once it is loaded: results computed while it was still being
+        # prepared (without GENCODE transcripts) must not be served after it is ready
+        active_release = self.gencode_release if self.reference_index() is not None else None
+        return (self.longread_gtf, self.longread_counts, self.shortread_gtf, self.shortread_counts, active_release)
+
+    @property
+    def reference_label(self) -> str:
+        """'GENCODE V50' etc."""
+        return release_label(self.gencode_release)
 
     def layout_config(self) -> Dict:
         """Which panels of the Query view should be visible for this upload."""
@@ -693,20 +721,47 @@ class UserDataset:
             summary['modalities'].append(entry)
 
         summary['n_genes'] = len(genes)
+
+        # the GENCODE annotation merged into the upload (downloaded and indexed once per server)
+        if self.gencode_release:
+            def reference_progress(message: str, fraction: Optional[float]) -> None:
+                if progress is not None:
+                    progress(message, fraction)
+            try:
+                reference = get_reference_index(self.gencode_release, prepare=True, progress=reference_progress)
+                summary['gencode'] = {'label': self.reference_label, 'n_genes': reference.n_genes,
+                                      'n_transcripts': reference.n_transcripts}
+            except UserDataError as exc:
+                summary['warnings'].append(
+                    f"{exc} Your data is shown without GENCODE transcripts; pick a release in the Query tab to retry."
+                )
+
         if progress is not None:
             progress("Done", 1.0)
         return summary
 
     # -- genes --------------------------------------------------------------
 
-    def has_gene(self, gene: str) -> bool:
+    def has_user_gene(self, gene: str) -> bool:
+        """True when the gene is in one of the uploaded GTFs."""
         return any(
             index is not None and index.has_gene(gene)
             for index in (self.index(LONGREAD), self.index(SHORTREAD))
         )
 
+    def has_gene(self, gene: str) -> bool:
+        """True when the gene is in the upload or in the merged GENCODE annotation."""
+        if self.has_user_gene(gene):
+            return True
+        reference = self.reference_index()
+        return (reference is not None and reference.has_gene(gene)
+                and gene not in self._reference_genes_of_user_genes())
+
     def search_genes(self, query: Optional[str] = None, limit: int = 50, include: Optional[str] = None) -> List[str]:
-        """Gene names for the dropdowns (union of both modalities), always containing ``include`` if it exists."""
+        """
+        Gene names for the dropdowns (union of both modalities and the merged GENCODE annotation),
+        always containing ``include`` if it exists.
+        """
         merged: List[str] = []
         seen = set()
         if include and self.has_gene(include):
@@ -717,6 +772,11 @@ class UserDataset:
             index = self.index(modality)
             if index is not None:
                 candidates.extend(index.search_genes(query, limit))
+        reference = self.reference_index()
+        if reference is not None:
+            # a GENCODE gene the upload lists under another key (e.g. its gene_id) is found under that key
+            user_key_of = {name: key for key, name in self._reference_gene_map().items()}
+            candidates.extend(user_key_of.get(g, g) for g in reference.search_genes(query, limit))
         needle = (query or '').strip().lower()
         candidates.sort(key=lambda g: (not g.lower().startswith(needle), g.upper()))
         for gene in candidates:
@@ -738,20 +798,154 @@ class UserDataset:
         return None
 
     def junction_modality(self, gene: str) -> Optional[str]:
-        """Modality the junctions come from: the short-read GTF when uploaded, else imputed from long-read."""
+        """
+        Modality the junctions come from: the short-read GTF when uploaded, else imputed from long-read,
+        else (a gene only GENCODE has) imputed from the GENCODE transcripts.
+        """
         for modality in (SHORTREAD, LONGREAD):
             index = self.index(modality)
             if index is not None and index.has_gene(gene):
                 return modality
+        if self.reference_transcripts(gene):
+            return GENCODE_SOURCE
         return None
 
     def transcripts(self, gene: str, modality: Optional[str] = None) -> List[Dict]:
+        """Transcripts of a gene in one uploaded GTF (``GENCODE_SOURCE``: the GENCODE transcripts the upload lacks)."""
         modality = modality or self.structure_modality(gene)
+        if modality == GENCODE_SOURCE:
+            return self.reference_transcripts(gene)
         index = self.index(modality) if modality else None
         return index.gene_transcripts(gene) if index is not None else []
 
+    # -- merged GENCODE annotation -------------------------------------------
+
+    def reference_index(self) -> Optional[GTFIndex]:
+        """The parsed GENCODE release of this upload, or ``None`` while it is not prepared yet."""
+        try:
+            return get_reference_index(self.gencode_release) if self.gencode_release else None
+        except UserDataError:
+            return None
+
+    def _reference_genes_of_user_genes(self) -> set:
+        """GENCODE gene names that the upload already lists under another key (e.g. its gene_id)."""
+        return set(self._reference_gene_map().values())
+
+    def _reference_gene_map(self) -> Dict[str, str]:
+        """
+        Uploaded gene key -> GENCODE gene name, for uploaded genes whose key is not itself a GENCODE
+        gene name but whose gene_id (or key) is a GENCODE gene_id, version suffix ignored.
+        """
+        def compute() -> Dict[str, str]:
+            reference = self.reference_index()
+            mapping: Dict[str, str] = {}
+            if reference is None:
+                return mapping
+            for modality in (LONGREAD, SHORTREAD):
+                index = self.index(modality)
+                if index is None:
+                    continue
+                for gene in index.genes:
+                    if gene in mapping or reference.has_gene(gene):
+                        continue
+                    key = reference.gene_key_for_id(index.gene_id(gene)) or reference.gene_key_for_id(gene)
+                    if key is not None:
+                        mapping[gene] = key
+            return mapping
+        if self.reference_index() is None:
+            return {}
+        return _memo((self.cache_key, 'reference_gene_map'), compute)
+
+    def reference_gene(self, gene: str) -> Optional[str]:
+        """GENCODE gene name of a gene shown in the app (``None`` when GENCODE does not have it)."""
+        reference = self.reference_index()
+        if reference is None or not gene:
+            return None
+        mapped = self._reference_gene_map().get(gene)
+        if mapped is not None:
+            return mapped
+        return gene if reference.has_gene(gene) else None
+
+    def reference_transcripts(self, gene: str) -> List[Dict]:
+        """
+        GENCODE transcripts of a gene that the upload does not already have, in GENCODE order.
+
+        A GENCODE transcript is left out when an uploaded transcript of the gene has the same ID
+        (version ignored), contains its ID (e.g. ``L2HGDH::ENST00000267436.9``) or has exactly the
+        same exons. Entries look like ``GTFIndex.gene_transcripts``
+        entries with ``source`` = ``GENCODE_SOURCE``; their chromosome is written like the upload's.
+        """
+        reference = self.reference_index()
+        if reference is None:
+            return []
+
+        def compute() -> List[Dict]:
+            key = self.reference_gene(gene)
+            if key is None:
+                return []
+            uploaded = self.transcripts(gene, LONGREAD) + self.transcripts(gene, SHORTREAD)
+            uploaded_ids = {t['transcript_id'].split('.')[0] for t in uploaded}
+            for t in uploaded:  # GENCODE IDs embedded in uploaded IDs, e.g. L2HGDH::ENST00000267436.9
+                uploaded_ids.update(_embedded_transcript_ids(t['transcript_id']))
+            uploaded_chains = {tuple(t['exons']) for t in uploaded}
+            chrom = uploaded[0]['chrom'] if uploaded else None
+            extra = []
+            for transcript in reference.gene_transcripts(key):
+                if chrom is not None and _chrom_name(chrom) != _chrom_name(transcript['chrom']):
+                    return []  # same name, different locus: not the uploaded gene
+                if (transcript['transcript_id'].split('.')[0] in uploaded_ids
+                        or tuple(transcript['exons']) in uploaded_chains):
+                    continue
+                extra.append(dict(transcript, chrom=chrom or transcript['chrom'], source=GENCODE_SOURCE))
+            return extra
+        return _memo((self.cache_key, 'reference_transcripts', gene), compute)
+
+    def display_transcripts(self, gene: str) -> List[Dict]:
+        """
+        Every transcript drawn for a gene: the uploaded ones (structure GTF, ``source`` = its modality)
+        followed by the GENCODE transcripts the upload lacks. ``id`` values continue across both, so
+        they match the rows of the isoform master table.
+        """
+        def compute() -> List[Dict]:
+            modality = self.structure_modality(gene)
+            uploaded = [dict(t, source=modality) for t in self.transcripts(gene, modality)] if modality else []
+            next_id = max((t['id'] for t in uploaded), default=0) + 1
+            extra = [dict(t, id=next_id + i) for i, t in enumerate(self.reference_transcripts(gene))]
+            return uploaded + extra
+        return _memo((self.cache_key, 'display_transcripts', gene), compute)
+
+    def reference_annotation(self, gene: str) -> Optional[Dict]:
+        """
+        The gene in the merged GENCODE release, in the shape the tables and plots use to flag annotated
+        isoforms / junctions: ``{'available', 'hashes', 'junctions', 'transcript_ids', 'label'}``.
+        ``None`` while the release is not prepared (callers then fall back to the database reference).
+        """
+        reference = self.reference_index()
+        if reference is None:
+            return None
+
+        def compute() -> Dict:
+            key = self.reference_gene(gene)
+            transcripts = reference.gene_transcripts(key) if key else []
+            hashes, junctions, transcript_ids = set(), set(), set()
+            for transcript in transcripts:
+                transcript_ids.add(transcript['transcript_id'])
+                transcript_ids.add(transcript['transcript_id'].split('.')[0])
+                hash_id = isoform_hash(transcript['exons'])
+                if hash_id:
+                    hashes.add(hash_id)
+                junctions.update(_collect_junctions([transcript]).keys())
+            return {
+                'available': bool(transcripts),
+                'hashes': frozenset(hashes),
+                'junctions': frozenset(junctions),
+                'transcript_ids': frozenset(transcript_ids),
+                'label': self.reference_label,
+            }
+        return _memo((self.cache_key, 'reference_annotation', gene), compute)
+
     def gene_info(self, gene: str) -> Dict:
-        transcripts = self.transcripts(gene)
+        transcripts = self.display_transcripts(gene)
         if not transcripts:
             return {}
         return {
@@ -1030,7 +1224,7 @@ class UserDataset:
 
     def feature_counts(self, gene: str) -> Dict[str, int]:
         return {
-            'n_transcripts': len(self.transcripts(gene)),
+            'n_transcripts': len(self.display_transcripts(gene)),
             'n_junctions': len(self.junctions(gene)),
             'n_isoform_rows': len(self.transcripts(gene, LONGREAD)) if self.has_longread_counts else 0,
             'n_junction_rows': len(self.junctions(gene)) if self.has_shortread_counts else 0,
@@ -1088,6 +1282,7 @@ class UserDataset:
             {'name': 'Gene Id', 'id': 'gene_id', 'type': 'text'},
             {'name': 'Transcript Id', 'id': 'transcript_id', 'type': 'text'},
             {'name': 'Hash Id', 'id': 'hash_id', 'type': 'text'},
+            {'name': 'Source', 'id': 'transcript_source', 'type': 'text'},
             {'name': 'Isoform Annotated', 'id': 'isoform_annotated', 'type': 'numeric'},
             {'name': 'Isoform Number Of Exons', 'id': 'isoform_number_of_exons', 'type': 'numeric'},
         ]
@@ -1125,7 +1320,9 @@ class UserDataset:
 
     def isoform_table(self, gene: str, reference: Optional[Dict] = None) -> List[Dict]:
         """
-        Rows of the long-read isoform master table for a gene.
+        Rows of the long-read isoform master table for a gene: the uploaded long-read transcripts,
+        then the GENCODE transcripts the upload lacks (no expression values, ``transcript_source``
+        names the release).
 
         ``reference`` (optional) carries ``hashes`` and ``transcript_ids`` of the
         Isoform Gazer / GENCODE reference for the same gene; a transcript counts
@@ -1135,14 +1332,15 @@ class UserDataset:
         if not self.has_longread:
             return []
         transcripts = self.transcripts(gene, LONGREAD)
-        if not transcripts:
+        reference_transcripts = [t for t in self.display_transcripts(gene) if t.get('source') == GENCODE_SOURCE]
+        if not transcripts and not reference_transcripts:
             return []
 
         reference = reference or {}
         reference_hashes = reference.get('hashes') or set()
         reference_ids = reference.get('transcript_ids') or set()
 
-        expression = self.isoform_expression(gene, LONGREAD)
+        expression = self.isoform_expression(gene, LONGREAD) if transcripts else None
         metrics = self.gene_metrics(gene) if expression is not None else None
         if metrics is not None and metrics.get('modality') != LONGREAD:
             metrics = None
@@ -1162,6 +1360,7 @@ class UserDataset:
                 _ENSEMBL_TRANSCRIPT_RE.match(transcript_id)
                 or transcript_id in reference_ids
                 or transcript_id.split('.')[0] in reference_ids
+                or any(t in reference_ids for t in _embedded_transcript_ids(transcript_id))
                 or (hash_id and hash_id in reference_hashes)
             )
             row = {
@@ -1170,6 +1369,7 @@ class UserDataset:
                 'gene_id': transcript['gene_id'],
                 'transcript_id': transcript_id,
                 'hash_id': hash_id,
+                'transcript_source': self.longread_name,
                 'isoform_annotated': int(annotated),
                 'isoform_number_of_exons': len(transcript['exons']),
             }
@@ -1190,6 +1390,25 @@ class UserDataset:
 
         if expression is not None:
             rows.sort(key=lambda r: -(r.get('isoform_average_tpm') or 0.0))
+
+        # GENCODE transcripts the uploaded data lacks are listed after the uploaded ones, without expression values
+        for transcript in reference_transcripts:
+            row = {
+                'id': transcript['id'],
+                'gene_name': gene,
+                'gene_id': transcript['gene_id'],
+                'transcript_id': transcript['transcript_id'],
+                'hash_id': isoform_hash(transcript['exons']),
+                'transcript_source': self.reference_label,
+                'isoform_annotated': 1,
+                'isoform_number_of_exons': len(transcript['exons']),
+            }
+            if expression is not None:
+                row.update({'isoform_average_tpm': None, 'isoform_max_tpm': None, 'isoform_expressed_samples': None,
+                            'isoform_ratio': None, 'isoform_effective': None})
+                for column_id, _ in expression_columns:
+                    row[column_id] = None
+            rows.append(row)
         return rows
 
     def junction_table(self, gene: str, reference: Optional[Dict] = None) -> List[Dict]:
