@@ -22,6 +22,7 @@ import plotly.graph_objs as go
 
 from data_utils import apply_distance_preprocessing, get_plotly_colorscale
 from isoform_utils import create_empty_isoform_message
+from data_utils import label_width_px, text_width_px
 from junction_utils import apply_colorscale_to_clustergram, create_empty_clustergram_message
 from gencode_reference import GENCODE_SOURCE
 from user_data_processing import LONGREAD, SHORTREAD, UserDataset
@@ -117,36 +118,9 @@ def _quantize(fraction: float) -> float:
     return round(float(fraction) * COLOR_BINS) / COLOR_BINS
 
 
-def _text_width_px(n_characters: int, font_size: int = 12) -> int:
-    """Estimated rendered width of a label (transcript / junction IDs: digits, hex and capitals)."""
-    return int(round(n_characters * font_size * 0.58))
-
-
-# Approximate glyph widths (in em) of Plotly's default font, by character class
-_NARROW_CHARACTERS = set(" .,:;'|!il")
-_MEDIUM_CHARACTERS = set("()[]{}-/\\_ftjr")
-
-
-def _label_width_px(text: str, font_size: int = 12) -> int:
-    """
-    Estimated rendered width of one label, from the characters it is made of.
-
-    Closer than a flat per-character width for IDs that mix capitals, digits, hex and punctuation
-    (e.g. ``GENE::ENST00000398493.5``), which is what lets the colourbar sit near the labels.
-    """
-    width = 0.0
-    for character in str(text):
-        if character in _NARROW_CHARACTERS:
-            width += 0.28
-        elif character in _MEDIUM_CHARACTERS:
-            width += 0.40
-        elif character.isupper():
-            width += 0.66
-        elif character.isdigit():
-            width += 0.575
-        else:
-            width += 0.59
-    return int(np.ceil(width * font_size))
+# Text width estimates are shared with the database plots (see data_utils)
+_text_width_px = text_width_px
+_label_width_px = label_width_px
 
 
 def _clustergram_colorbar(row_labels: Iterable, title_text: str, cmin: float, cmax: float) -> Tuple[Dict, int]:

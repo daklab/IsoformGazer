@@ -13,8 +13,9 @@ import base64
 from matplotlib.patches import Patch
 import dash_bio
 from dash import dcc
-from data_utils import apply_distance_preprocessing, get_matplotlib_colormap, get_table_prefix, get_plotly_colorscale
-from isoform_utils import (load_psl_data, get_gene_id_for_gene_name, abbreviate_transcript_name,
+from data_utils import (apply_distance_preprocessing, get_matplotlib_colormap, get_table_prefix, get_plotly_colorscale,
+                        colorbar_width_px, max_label_width_px)
+from isoform_utils import (load_psl_data, get_gene_id_for_gene_name,
                            calculate_dynamic_structure_plot_height, calculate_clustergram_min_height,
                            get_tissue_tpm_for_isoforms, get_organ_tpm_for_isoforms, get_organ_colors)
 from isoformgazer.performance_utils import cached, cached_transcript_structure_processing, plot_optimizer
@@ -25,6 +26,13 @@ from isoformgazer.performance_utils import cached, cached_transcript_structure_p
 MIN_MARGIN = 8
 MAX_MARGIN = 55
 MAX_MARGIN_LABELS = 65
+
+# Structure plot labels and colourbars (see create_junction_exon_visualization)
+STRUCTURE_LABEL_FONT_SIZE = 12
+STRUCTURE_COLORBAR_GAP_PX = 16   # widest transcript / junction label -> colourbar
+STRUCTURE_COLORBAR_PAD_PX = 4    # keeps the colourbar off the figure's right edge
+# pinned to the figure's right edge, so its distance from the labels does not change with the window width
+STRUCTURE_COLORBAR_POSITION = dict(xref='container', x=1.0, xanchor='right', xpad=STRUCTURE_COLORBAR_PAD_PX)
 
 ###################################################################
 # TEXT WRAPPING UTILITIES
@@ -1568,7 +1576,7 @@ def create_junction_exon_visualization(gene_data: dict,
         max_end = plot_data['transcript_end'].max()
         y_max = len(transcript_summary) + 1
         
-        transcript_labels = [abbreviate_transcript_name(trans_id) for trans_id in transcript_summary['trans_id'].tolist()]
+        transcript_labels = [str(trans_id) for trans_id in transcript_summary['trans_id'].tolist()]  # full hash IDs
         transcript_y_positions = transcript_summary['trans_order'].tolist()
         
         # Group introns by color (to minimize number of traces)
@@ -1584,7 +1592,7 @@ def create_junction_exon_visualization(gene_data: dict,
             intron_groups[color].append({
                 'x': [transcript['transcript_start'], transcript['transcript_end'], None],
                 'y': [transcript['trans_order'], transcript['trans_order'], None],
-                'text': [f"Isoform ID: {transcript['id']}<br>Transcript: {abbreviate_transcript_name(transcript['trans_id'])}<br>Length: {transcript['transcript_length']:,} bp", "", ""]
+                'text': [f"Isoform ID: {transcript['id']}<br>Transcript: {transcript['trans_id']}<br>Length: {transcript['transcript_length']:,} bp", "", ""]
             })
 
         # One trace per color group
@@ -1682,7 +1690,7 @@ def create_junction_exon_visualization(gene_data: dict,
                 })
 
                 # Build hover text with optional TPM info
-                hover_text = f"Isoform ID: {isoform_id}<br>Transcript ID: {abbreviate_transcript_name(trans_id)}<br>Exon: {exon['exon_number']}<br>Size: {exon['exon_size']} bp<br>Coordinates: {exon['exon_start']:,} - {exon['exon_end']:,}"
+                hover_text = f"Isoform ID: {isoform_id}<br>Transcript ID: {trans_id}<br>Exon: {exon['exon_number']}<br>Size: {exon['exon_size']} bp<br>Coordinates: {exon['exon_start']:,} - {exon['exon_end']:,}"
                 if color_by_abundance and transcript_tpm_dict and isoform_id in transcript_tpm_dict:
                     tpm = transcript_tpm_dict[isoform_id]
                     if tpm is not None:
@@ -1918,6 +1926,7 @@ def create_junction_exon_visualization(gene_data: dict,
     else:
         selected_colorscale = get_plotly_colorscale('Viridis')
 
+    colorbar_widths = []  # px taken by each colourbar added below (they are stacked vertically)
     # Create PSI colorbar for junctions (independent of transcript coloring)
     if junctions and color_junctions_by_psi and 'psi_min' in locals() and 'psi_max' in locals():
         # Create invisible scatter trace with colorbar for PSI
@@ -1932,10 +1941,9 @@ def create_junction_exon_visualization(gene_data: dict,
                     title=dict(text="Junction<br>Average PSI", font=dict(size=16)),
                     thickness=20,
                     len=0.4,
-                    x=1.22,
-                    xpad=0,
                     y=0.78,
-                    tickfont=dict(size=10)
+                    tickfont=dict(size=10),
+                    **STRUCTURE_COLORBAR_POSITION
                 ),
                 showscale=True,
                 size=0,
@@ -1945,6 +1953,7 @@ def create_junction_exon_visualization(gene_data: dict,
             hoverinfo='none',
             name='PSI Scale'
         ))
+        colorbar_widths.append(colorbar_width_px("Junction<br>Average PSI", psi_min, psi_max))
 
     if color_by_abundance:
         if not transcript_summary.empty:
@@ -1984,10 +1993,9 @@ def create_junction_exon_visualization(gene_data: dict,
                             title=dict(text=colorbar_title, font=dict(size=16)),
                             thickness=20,
                             len=0.4,
-                            x=1.22,
-                            xpad=0,
                             y=transcript_colorbar_y,
-                            tickfont=dict(size=10)
+                            tickfont=dict(size=10),
+                            **STRUCTURE_COLORBAR_POSITION
                         ),
                         showscale=True,
                         size=0,
@@ -1997,16 +2005,18 @@ def create_junction_exon_visualization(gene_data: dict,
                     hoverinfo='none',
                     name='TPM Scale'
                 ))
+                colorbar_widths.append(colorbar_width_px(colorbar_title, cmin_val, cmax_val))
 
     total_y_range = junction_y_start + len(junctions) * 1.0 + 0.5 if junctions else y_max
 
-    # keep labels and colorbars at fixed distance away from y-axis labels (accounting for length of isoform hashes)
-    if color_by_abundance or color_junctions_by_psi:
-        right_margin = 250
-        label_xshift_pixels = 10
-    else:
-        right_margin = 200
-        label_xshift_pixels = 10
+    # Labels sit just right of the plot area and the colourbars (stacked, pinned to the figure's right
+    # edge) just right of the widest label: the right margin is measured from the full transcript hash
+    # IDs and junction IDs, so neither overlaps the other at any window width.
+    label_xshift_pixels = 10
+    right_margin = label_xshift_pixels + max_label_width_px(list(transcript_labels) + list(junction_labels),
+                                                            STRUCTURE_LABEL_FONT_SIZE) + 8
+    if colorbar_widths:
+        right_margin += STRUCTURE_COLORBAR_GAP_PX + max(colorbar_widths) + STRUCTURE_COLORBAR_PAD_PX
 
     fig.update_layout(
         title={
@@ -2057,7 +2067,7 @@ def create_junction_exon_visualization(gene_data: dict,
             showarrow=False,
             xanchor='left',
             yanchor='middle',
-            font=dict(size=12)
+            font=dict(size=STRUCTURE_LABEL_FONT_SIZE)
         )
 
     for idx, junction in enumerate(junction_labels):
@@ -2071,7 +2081,7 @@ def create_junction_exon_visualization(gene_data: dict,
             showarrow=False,
             xanchor='left',
             yanchor='middle',
-            font=dict(size=12, color='black')
+            font=dict(size=STRUCTURE_LABEL_FONT_SIZE, color='black')
         )
 
     return fig

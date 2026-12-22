@@ -13,7 +13,8 @@ import plotly.graph_objs as go
 import plotly.express as px
 from plotly.subplots import make_subplots
 from typing import List, Tuple
-from data_utils import apply_distance_preprocessing, extract_gtf_attr_val, get_matplotlib_colormap, get_table_prefix, get_plotly_colorscale
+from data_utils import (apply_distance_preprocessing, extract_gtf_attr_val, get_matplotlib_colormap, get_table_prefix,
+                        get_plotly_colorscale, colorbar_width_px, label_width_px, max_label_width_px)
 from performance_utils import cached, memory_tracker, plot_optimizer
 # suppresses "Mean of empty slice" warnings coming from numpy when computing nanmean on all-NaN arrays for isoform clustergram log(TPM) data display...
 warnings.filterwarnings('ignore', category=RuntimeWarning, message='Mean of empty slice')
@@ -708,6 +709,7 @@ def create_transcript_structure_plot(db_path: str,
             connectgaps=False  
         ))
 
+    colorbar_px = 0  # px taken by the TPM colourbar, when there is one
     if color_by_abundance:
         if colorscale:
             selected_colorscale = get_plotly_colorscale(colorscale)
@@ -750,9 +752,10 @@ def create_transcript_structure_plot(db_path: str,
                             title=dict(text=colorbar_title, font=dict(size=16)),
                             thickness=20,
                             len=0.6,
-                            x=1.15,
                             y=0.78,
-                            tickfont=dict(size=10)
+                            tickfont=dict(size=10),
+                            # pinned to the figure's right edge, past the transcript labels (see right_margin)
+                            xref='container', x=1.0, xanchor='right', xpad=4
                         ),
                         showscale=True,
                         size=0,
@@ -762,13 +765,17 @@ def create_transcript_structure_plot(db_path: str,
                     hoverinfo='none',
                     name='TPM Scale'
                 ))
+                colorbar_px = colorbar_width_px(colorbar_title, cmin_val, cmax_val)
 
     title_text = f"Transcripts for Gene {gene_name} ({gene_ensembl_id})<br>(ORF Perplexity: {orf_perplexity}, Coordinates: {min_start} - {max_end}, Strand: {strand})"
 
-    if color_by_abundance:
-        right_margin = 300
-    else: 
-        right_margin = 200
+    # Full transcript hash IDs sit just right of the plot area, and the TPM colourbar (pinned to the
+    # figure's right edge) just right of the widest of them, so they never overlap at any window width.
+    transcript_labels = [str(trans_id) for trans_id in transcript_summary['trans_id']]
+    label_xshift_pixels = 10
+    right_margin = label_xshift_pixels + max_label_width_px(transcript_labels, 12) + 8
+    if colorbar_px:
+        right_margin += 16 + colorbar_px + 4
 
     fig.update_layout(
         title={
@@ -779,7 +786,7 @@ def create_transcript_structure_plot(db_path: str,
         },
         xaxis=dict(
             title="Genomic Position",
-            range=[min_start - 1000, max_end + (max_end - min_start) * 0.3 + 1000],
+            range=[min_start - 1000, max_end + 1000],
             showgrid=False,
             tickformat=',',
             rangeslider=dict(visible=False, range=[min_start, max_end]),
@@ -807,11 +814,13 @@ def create_transcript_structure_plot(db_path: str,
         autosize=True
     )
     
-    for _, transcript in transcript_summary.iterrows():
+    for label, (_, transcript) in zip(transcript_labels, transcript_summary.iterrows()):
         fig.add_annotation(
-            x=max_end + (max_end - min_start) * 0.02,
+            x=1.0,
+            xref='paper',
+            xshift=label_xshift_pixels,
             y=transcript['trans_order'],
-            text=abbreviate_transcript_name(transcript['trans_id']),
+            text=label,
             showarrow=False,
             xanchor='left',
             yanchor='middle',
@@ -872,7 +881,7 @@ def create_isoform_expression_heatmap(tpm_data: pd.DataFrame,
     tissue_cols = [col for col in tpm_data.columns if col not in metadata_cols]
     
     transcript_names = tpm_data['transcript'].tolist() if 'transcript' in tpm_data.columns else tpm_data.index.tolist()
-    transcript_names_abbreviated = abbreviate_transcript_names(transcript_names)
+    transcript_names_abbreviated = [str(name) for name in transcript_names]  # full hash IDs (name kept for the code below)
 
     if collapse_mode == 'tissue':
         heatmap_data, tissue_display_names, tissue_categories = average_lrs_by_tissue(tpm_data, tissue_cols)
@@ -1106,7 +1115,7 @@ def create_isoform_expression_clustergram(tpm_data: pd.DataFrame,
         log_tpm_data = log_tpm_data.iloc[sort_indices].reset_index(drop=True)
 
     transcript_names = expression_data['transcript'].tolist() if 'transcript' in expression_data.columns else expression_data.index.tolist()
-    transcript_names_abbreviated = abbreviate_transcript_names(transcript_names)
+    transcript_names_abbreviated = [str(name) for name in transcript_names]  # full hash IDs (name kept for the code below)
     num_transcripts = len(transcript_names)
 
     if height <= 875:
@@ -1352,23 +1361,37 @@ def create_isoform_expression_clustergram(tpm_data: pd.DataFrame,
     # Scale positions based on number of tissues - more tissues = legends closer to plot
     #width_scale = min(1.0, 20 / max(num_tissues, 20))
     
-    # Colorbar positioning - use paper coordinate at plot edge, then shift by pixels
-    colorbar_x_paper = 1.0  
-    colorbar_pixel_offset = 150 
+    # Right of the heatmap, left to right: row labels (full transcript hash IDs), the colourbar, the organ
+    # legend. All are laid out in pixels from the plot area's right edge and the right margin is exactly
+    # their total width, so nothing overlaps and the heatmap keeps all the remaining width at any window
+    # size. The colourbar is pinned to the figure's right edge (xref='container') rather than pushed out
+    # with xpad: Plotly pads a colourbar on both sides and widens the margin to fit, which left a large
+    # empty band right of the legend.
     colorbar_y_position = 1.005
+    row_label_font_size = min(13, max(10, int(height / 60) + 2))  # same as the y axis tick font below
+    row_label_px = max_label_width_px(transcript_names_abbreviated, row_label_font_size)
+    label_to_colorbar_gap_px = 24
+    colorbar_to_legend_gap_px = 30
+    edge_pad_px = 10
 
-    # Use pixel-based positioning for legend items to keep spacing constant regardless of height
-    # yshift works in pixels, not in paper coordinates, so spacing remains fixed
-    pixels_between_items = 25  # Pixel distance between legend items
-    vertical_offset_pixels = 7  # Pixel offset from top before first item
-    legend_y_start = colorbar_y_position  # Fixed paper coordinate (top of plot)
+    # Organ legend: same font sizes as the short-read clustergram's
+    organ_legend_title_size = 16
+    organ_legend_item_size = 11
+    organ_legend_px = max(label_width_px("Organ Legend", organ_legend_title_size),
+                          22 + max_label_width_px(unique_organs, organ_legend_item_size))
 
+    colorbar_px = 60
     try:
         if len(clustergram.data) > 0:
             heatmap_trace = clustergram.data[-1]
+            z_values = pd.to_numeric(pd.Series(np.asarray(heatmap_trace.z, dtype=object).ravel()), errors='coerce')
+            if z_values.notna().any():
+                colorbar_px = colorbar_width_px(data_type, z_values.min(), z_values.max())
             if hasattr(heatmap_trace, 'colorbar'):
-                heatmap_trace.colorbar.x = colorbar_x_paper
-                heatmap_trace.colorbar.xpad = colorbar_pixel_offset
+                heatmap_trace.colorbar.xref = 'container'
+                heatmap_trace.colorbar.x = 1.0
+                heatmap_trace.colorbar.xanchor = 'right'
+                heatmap_trace.colorbar.xpad = colorbar_to_legend_gap_px + organ_legend_px + edge_pad_px
                 heatmap_trace.colorbar.y = colorbar_y_position
                 heatmap_trace.colorbar.yanchor = 'top'
                 heatmap_trace.colorbar.len = 0.3
@@ -1377,11 +1400,15 @@ def create_isoform_expression_clustergram(tpm_data: pd.DataFrame,
     except Exception as e:
         print(f"Warning: Could not update colorbar position: {e}")
 
-    legend_base_x = colorbar_x_paper
-    # Offset from plot edge = colorbar offset + colorbar width + spacing between legends
-    base_spacing = 30
-    extra_spacing_log_tpm = 20 if (data_type == "Log TPM" or data_type == "log_tpm") else 0
-    legend_pixel_offset = colorbar_pixel_offset + 20 + base_spacing + extra_spacing_log_tpm 
+    legend_pixel_offset = row_label_px + label_to_colorbar_gap_px + colorbar_px + colorbar_to_legend_gap_px
+    right_margin = legend_pixel_offset + organ_legend_px + edge_pad_px
+
+    # Use pixel-based positioning for legend items to keep spacing constant regardless of height
+    # yshift works in pixels, not in paper coordinates, so spacing remains fixed
+    pixels_between_items = 25  # Pixel distance between legend items
+    vertical_offset_pixels = 7  # Pixel offset from top before first item
+    legend_y_start = colorbar_y_position  # Fixed paper coordinate (top of plot)
+    legend_base_x = 1.0  # plot area's right edge; annotations are shifted from it in pixels
 
     clustergram.add_annotation(
         x=legend_base_x,
@@ -1394,7 +1421,7 @@ def create_isoform_expression_clustergram(tpm_data: pd.DataFrame,
         showarrow=False,
         xanchor="left",
         yanchor="top",
-        font=dict(size=11, family="Open Sans, verdana, arial, sans-serif")
+        font=dict(size=organ_legend_title_size, family="Open Sans, verdana, arial, sans-serif")
     )
 
     for i, (organ, color) in enumerate(zip(unique_organs, unique_colors)):
@@ -1409,7 +1436,7 @@ def create_isoform_expression_clustergram(tpm_data: pd.DataFrame,
             showarrow=False,
             xanchor='left',
             yanchor='top',
-            font=dict(size=10)
+            font=dict(size=organ_legend_item_size)
         )
     
     clustergram.update_layout(
@@ -1421,7 +1448,7 @@ def create_isoform_expression_clustergram(tpm_data: pd.DataFrame,
         },
         margin=dict(
                 l=min(20, left_margin + 50),
-                r=350,
+                r=right_margin,
                 t=90,
                 b=bottom_margin
         ),
@@ -1432,7 +1459,7 @@ def create_isoform_expression_clustergram(tpm_data: pd.DataFrame,
         yaxis=dict(
             automargin=True,
             tickangle=0,
-            tickfont=dict(size=min(13, max(10, int(height/60)+2))),
+            tickfont=dict(size=row_label_font_size),
             showgrid=True,
             gridcolor='white',
             gridwidth=1
@@ -1452,7 +1479,17 @@ def create_isoform_expression_clustergram(tpm_data: pd.DataFrame,
         plot_bgcolor=gridline_color if show_gridlines else 'rgba(0,0,0,0)',
         paper_bgcolor='white'
     )
-    
+    # The row labels (heatmap y axis) already have room in the right margin computed above: letting Plotly
+    # grow the margin for them as well would count them twice and squeeze the heatmap.
+    clustergram.update_layout(yaxis11=dict(automargin=False))
+    # The shared Clustergram ends the heatmap column (and the dendrogram / colour bar above it) at 95% of
+    # the plot width, leaving an empty strip before the row labels whose width grows with the window. Run
+    # them to the plot area's edge, where the label / colourbar / legend layout above starts.
+    for axis_name in ('xaxis1', 'xaxis3', 'xaxis5', 'xaxis7', 'xaxis11', 'xaxis15'):
+        axis = clustergram.layout[axis_name]
+        if axis.domain is not None and axis.domain[1] == 0.95:
+            axis.domain = [axis.domain[0], 1.0]
+
     return clustergram
 
 

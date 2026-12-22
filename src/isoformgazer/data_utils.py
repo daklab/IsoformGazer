@@ -42,6 +42,59 @@ def _event_id_condition(operator, value):
     return (clause if operator == 'eq' else f"NOT {clause}"), [value, suffix]
 
 
+# ---------------------------------------------------------------------------
+# Estimated text widths, used to lay out plot labels and colourbars in pixels (Plotly cannot
+# measure text for us when the figure is built). Shared by the database and user-data plots.
+# ---------------------------------------------------------------------------
+def text_width_px(n_characters: int, font_size: int = 12) -> int:
+    """Estimated rendered width of a label (transcript / junction IDs: digits, hex and capitals)."""
+    return int(round(n_characters * font_size * 0.58))
+
+
+# Approximate glyph widths (in em) of Plotly's default font, by character class
+_NARROW_CHARACTERS = set(" .,:;'|!il")
+_MEDIUM_CHARACTERS = set("()[]{}-/\\_ftjr")
+
+
+def label_width_px(text, font_size: int = 12) -> int:
+    """
+    Estimated rendered width of one label, from the characters it is made of.
+
+    Closer than a flat per-character width for IDs that mix capitals, digits, hex and punctuation
+    (e.g. ``GENE::ENST00000398493.5`` or ``s3d38d43f9b8d0c4f:efb11b22b7d52bd08``).
+    """
+    width = 0.0
+    for character in str(text):
+        if character in _NARROW_CHARACTERS:
+            width += 0.28
+        elif character in _MEDIUM_CHARACTERS:
+            width += 0.40
+        elif character.isupper():
+            width += 0.66
+        elif character.isdigit():
+            width += 0.575
+        else:
+            width += 0.59
+    return int(np.ceil(width * font_size))
+
+
+def max_label_width_px(labels, font_size: int = 12) -> int:
+    """Width of the widest of ``labels`` (0 when there are none)."""
+    return max((label_width_px(label, font_size) for label in labels), default=0)
+
+
+def colorbar_width_px(title_text, cmin, cmax, title_font_size: int = 16, tick_font_size: int = 10,
+                      thickness: int = 20) -> int:
+    """
+    Horizontal space a vertical colourbar takes: the bar plus its tick labels, or its title (which
+    sits above the bar, starting at its left edge) when that is wider.
+    """
+    tick_characters = max(len(f'{float(value):.3g}') for value in (cmin, cmax)) + 1  # +1: Plotly's own rounding
+    ticks_px = 6 + text_width_px(tick_characters, tick_font_size)
+    title_px = max_label_width_px(str(title_text).split('<br>'), title_font_size)
+    return int(max(thickness + ticks_px, title_px))
+
+
 def query_master_table(db_path, table_name, page=0, page_size=10, sort_by=None, filters=None, gene_filter=None):
     """
     Query isoform data with pagination, sorting, and filtering.
