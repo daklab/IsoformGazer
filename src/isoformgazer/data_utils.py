@@ -1,3 +1,4 @@
+import re
 import sqlite3
 import numpy as np
 import pandas as pd
@@ -16,6 +17,29 @@ from matplotlib.colors import LinearSegmentedColormap
 def get_table_prefix(species="Human"):
     """Convert species name to table prefix for database queries"""
     return "mouse_" if species == "Mouse" else ""
+
+
+# Event IDs of the short-read master table are stored as '<gene ID>_atse_<n>' / '<gene ID>_gencode_ref_<n>'
+# (the ATSE plots and junction lookups need the full ID) but shown as 'atse_<n>' / 'gencode_ref_<n>':
+# the gene is already the selected one.
+_EVENT_GENE_PREFIX_RE = re.compile(r'^ENS[A-Z]*G\d+(?:\.\d+)?(?:_PAR_Y)?_(?=atse_|gencode_ref_)')
+
+
+def display_event_id(event_id):
+    """'ENSG00000081760.17_atse_2' -> 'atse_2' (likewise gencode_ref_<n>); other values are returned unchanged."""
+    return _EVENT_GENE_PREFIX_RE.sub('', event_id) if isinstance(event_id, str) else event_id
+
+
+def _event_id_condition(operator, value):
+    """
+    SQL for an '=' / '!=' filter on event_id: matches the displayed short ID ('atse_2') as well as
+    the stored full one. Returns (clause, params) or None for other operators.
+    """
+    if operator not in ('eq', 'ne'):
+        return None
+    suffix = '%\\_' + str(value).replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
+    clause = "(event_id = ? OR event_id LIKE ? ESCAPE '\\')"
+    return (clause if operator == 'eq' else f"NOT {clause}"), [value, suffix]
 
 
 def query_master_table(db_path, table_name, page=0, page_size=10, sort_by=None, filters=None, gene_filter=None):
@@ -39,7 +63,11 @@ def query_master_table(db_path, table_name, page=0, page_size=10, sort_by=None, 
     
     if filters:
         for column, operator, value in filters:
-            if operator == 'contains':
+            event_condition = _event_id_condition(operator, value) if column == 'event_id' else None
+            if event_condition:
+                where_clauses.append(event_condition[0])
+                params.extend(event_condition[1])
+            elif operator == 'contains':
                 where_clauses.append(f"LOWER({column}) LIKE LOWER(?)")
                 params.append(f"%{value}%")
             elif operator == 'eq':
@@ -489,7 +517,7 @@ def validate_filter_input(db_path, table_name, filter_query):
         'junctions': {
             'gene_name': {'type': 'string', 'rule': 'any'},
             'gene_id': {'type': 'string', 'rule': 'starts_with', 'value': 'ENSG'},
-            'event_id': {'type': 'string', 'rule': 'starts_with', 'value': 'ENSG'},
+            'event_id': {'type': 'string', 'rule': 'any'},  # shown as 'atse_<n>' (see display_event_id)
             'junction_id': {'type': 'string', 'rule': 'any'},
             'junction_id_index': {'type': 'integer', 'rule': 'numeric'},
             'atse_count': {'type': 'integer', 'rule': 'numeric'},

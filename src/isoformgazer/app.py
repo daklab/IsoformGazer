@@ -38,7 +38,7 @@ from data_utils import (
     get_all_gene_options, create_custom_spinner, validate_filter_input,
     is_cache_valid, load_default_gene_cache, save_default_gene_cache,
     generate_default_gene_cache, get_default_gene_cache_path, extract_gtf_attr_val,
-    get_table_prefix, ensure_isoform_hash_ids
+    get_table_prefix, ensure_isoform_hash_ids, display_event_id
 )
 from junction_utils import (
     create_summary_clustergram, create_gene_clustergram,
@@ -4479,6 +4479,10 @@ def update_junction_table_display(page_current, page_size, junction_full_data, f
     end_idx = (page_current + 1) * page_size
     paginated_data = full_data[start_idx:end_idx]
     page_count = math.ceil(total_count / page_size) if page_size else 1
+
+    # 'Event ID' without the (redundant) gene ID: ENSG00000081760.17_atse_2 -> atse_2
+    paginated_data = [dict(row, event_id=display_event_id(row['event_id'])) if row.get('event_id') else row
+                      for row in paginated_data]
 
     return paginated_data, page_count
 
